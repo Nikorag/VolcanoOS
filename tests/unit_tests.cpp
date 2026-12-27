@@ -17,6 +17,7 @@
 #include "netctl.hpp"
 #include "prefs.hpp"
 #include "qr.hpp"
+#include "runner.hpp"
 #include "cmd.hpp"
 #include "ini.hpp"
 #include "packages.hpp"
@@ -278,10 +279,24 @@ static void installableApps(const fs::path& tmp) {
   EQ(std::string(WebHost::contentType("a/b.js")), "text/javascript; charset=utf-8");
 }
 
+static void godotLaunch(const fs::path& tmp) {
+  const fs::path d = tmp / "godot";
+  fs::create_directories(d);
+  auto put = [&](const char* n, const std::string& s) { std::ofstream(d / n, std::ios::binary) << s; return d / n; };
+  const fs::path embedded = put("a.arm64", "ELF....12345678GDPC"), beside = put("b.arm64", "ELF"), other = put("c", "ELF GDPC no"), empty = put("d", "");
+  put("b.pck", "GDPC");
+  CHECK(isGodotGame(embedded)); CHECK(isGodotGame(beside)); CHECK(!isGodotGame(other)); CHECK(!isGodotGame(empty));
+  CHECK(!isGodotGame(d)); CHECK(!isGodotGame(d / "missing"));
+  EQ(withScreenSize(embedded, "--fullscreen", 1920, 1080), "--resolution 1920x1080 --fullscreen");
+  EQ(withScreenSize(beside, "--fullscreen -- --x", 3840, 2160), "--resolution 3840x2160 --fullscreen -- --x");
+  for (const char* same : {"", "--windowed", "--fullscreen --resolution 800x600", "-- --fullscreen"}) EQ(withScreenSize(embedded, same, 1920, 1080), same);
+  EQ(withScreenSize(other, "--fullscreen", 1920, 1080), "--fullscreen"); EQ(withScreenSize(embedded, "--fullscreen", 0, 0), "--fullscreen");
+}
+
 int main() {
   const fs::path tmp = fs::temp_directory_path() / ("vos-tests-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(std::rand()));
   fs::create_directories(tmp);
-  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp);
+  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp); godotLaunch(tmp);
   std::error_code ec;
   fs::remove_all(tmp, ec);
   std::printf("%d checks, %d failed\n", checks, failures);

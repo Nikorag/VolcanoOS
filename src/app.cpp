@@ -1018,7 +1018,12 @@ void App::launchNative(const GameEntry& g) {
   fs::path log = dataDir() / "logs" / (slugify(g.slug) + ".log");
   fs::path exe = opt_.demo ? fs::path(opt_.fakeGame) : inst->executable();
   fs::path wd = opt_.demo ? dataDir() : inst->versionDir();
-  if (!proc_.spawn(exe, wd, opt_.demo ? "" : inst->launchArgs, log, err, env)) {
+  std::string args = opt_.demo ? "" : inst->launchArgs;
+#ifdef __linux__
+  int sw = 0, sh = 0;
+  if (fullscreen_ && SDL_GetRendererOutputSize(ren_, &sw, &sh) == 0) args = withScreenSize(exe, args, sw, sh);
+#endif
+  if (!proc_.spawn(exe, wd, args, log, err, env)) {
     bridge_.reset();
     toast(upper(err), theme::err, 7);
     return;

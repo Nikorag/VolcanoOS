@@ -13,6 +13,13 @@
 
 namespace vos {
 
+// Godot draws its splash once, at the project's own window size, and does not redraw until the first scene
+// has loaded: under a compositor that sizes windows itself (cage) it sits in a corner of the TV until then.
+// Starting the game at the screen's size avoids that. The project's own stretch settings still apply.
+bool isGodotGame(const fs::path& exe);  // the game's data is beside the program, or on the end of it
+// `args` with the screen size added, if this is a Godot game started with --fullscreen and no size of its own.
+std::string withScreenSize(const fs::path& exe, const std::string& args, int w, int h);
+
 class GameProcess {
  public:
   GameProcess() = default;

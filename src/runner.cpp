@@ -1,7 +1,7 @@
 #include "runner.hpp"
 
 #include <algorithm>
-
+#include <fstream>
 #include <sstream>
 #include <vector>
 
@@ -24,6 +24,26 @@ static std::vector<std::string> splitArgs(const std::string& s) {
   std::string t;
   while (is >> t) out.push_back(t);
   return out;
+}
+
+bool isGodotGame(const fs::path& exe) {
+  std::error_code ec;
+  if (!fs::is_regular_file(exe, ec)) return false;
+  if (fs::is_regular_file(fs::path(exe).replace_extension(".pck"), ec) || fs::is_regular_file(fs::path(exe) += ".pck", ec)) return true;
+  std::ifstream f(exe, std::ios::binary);
+  char magic[4] = {};
+  return f.seekg(-4, std::ios::end) && f.read(magic, 4) && std::string(magic, 4) == "GDPC";
+}
+
+std::string withScreenSize(const fs::path& exe, const std::string& args, int w, int h) {
+  bool fullscreen = false;
+  for (const std::string& a : splitArgs(args)) {
+    if (a == "--" || a == "++") break;  // the rest is for the game's own scripts
+    if (a == "--resolution") return args;
+    if (a == "--fullscreen" || a == "-f") fullscreen = true;
+  }
+  if (!fullscreen || w <= 0 || h <= 0 || !isGodotGame(exe)) return args;
+  return "--resolution " + std::to_string(w) + "x" + std::to_string(h) + " " + args;
 }
 
 GameProcess::~GameProcess() {

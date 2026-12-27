@@ -114,7 +114,7 @@ if(BUILD_TESTING)
   add_executable(vos_tests EXCLUDE_FROM_ALL tests/unit_tests.cpp
     src/util.cpp src/sha256.cpp src/http.cpp src/api.cpp src/qr.cpp src/extract.cpp src/hub_data.cpp
     src/prefs.cpp src/sfx.cpp src/cmd.cpp src/netctl.cpp src/sysctl.cpp
-    src/ini.cpp src/packages.cpp src/webhost.cpp)
+    src/ini.cpp src/packages.cpp src/webhost.cpp src/runner.cpp)
   target_include_directories(vos_tests PRIVATE src third_party ${LibArchive_INCLUDE_DIRS})
   target_compile_definitions(vos_tests PRIVATE VOS_VERSION="${PROJECT_VERSION}" VOS_TEST_DIR="${CMAKE_SOURCE_DIR}/tests"
     VOS_ASSET_DIR="${CMAKE_SOURCE_DIR}/assets")
