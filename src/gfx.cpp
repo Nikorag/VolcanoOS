@@ -99,6 +99,17 @@ void Gfx::lintBox(Box kind, float x, float y, float w, float h, const std::strin
   if (!lint_ || lintMute_ > 0 || w <= 0 || h <= 0) return;
   auto name = [](Box k) { return k == Box::Prompt ? "prompt" : k == Box::Button ? "button" : "text"; };
   const float tol = 2.f;  // touching edges are fine; actual overlap is not
+  if (strict_ && kind == Box::Text) {
+    if (lintScroll_ && (x + w > w_ || x < 0 || y + h > H() || y < 0)) return;  // a card peeking in from the edge
+    if (x < -tol || y < -tol || x + w > w_ + tol || y + h > H() + tol) lintFail("text '" + what + "' runs off the screen");
+    for (const LintBox& b : lintBoxes_) {
+      if (b.kind != Box::Text || b.what == what) continue;  // the same string twice is a drop shadow
+      // Line boxes include empty leading above and below the letters, so allow some vertical touch.
+      const float slackY = std::min(h, b.h) * 0.30f;
+      if (x < b.x + b.w - 4 && b.x < x + w - 4 && y < b.y + b.h - slackY && b.y < y + h - slackY)
+        lintFail("text '" + what + "' overlaps text '" + b.what + "'");
+    }
+  }
   for (const LintBox& b : lintBoxes_) {
     if (kind != Box::Prompt && b.kind != Box::Prompt) continue;  // only prompts are policed against others
     if (x < b.x + b.w - tol && b.x < x + w - tol && y < b.y + b.h - tol && b.y < y + h - tol) {
@@ -111,10 +122,14 @@ void Gfx::lintBox(Box kind, float x, float y, float w, float h, const std::strin
 void Gfx::begin(Color clear) {
   lintBoxes_.clear();
   int ow = 0, oh = 0;
-  SDL_GetRendererOutputSize(r_, &ow, &oh);
+  // sdl2-compat reports the window's size even while a target is set, so ask the target itself.
+  if (SDL_Texture* target = SDL_GetRenderTarget(r_)) SDL_QueryTexture(target, nullptr, nullptr, &ow, &oh);
+  else SDL_GetRendererOutputSize(r_, &ow, &oh);
   if (oh < 1) oh = 1;
   scale_ = oh / 1080.f;
   w_ = ow / scale_;
+  SDL_RenderSetScale(r_, 1, 1);
+  SDL_RenderSetViewport(r_, nullptr);  // the last frame may have gone to a target of another size
   SDL_RenderSetScale(r_, scale_, scale_);
   SDL_RenderSetClipRect(r_, nullptr);
   SDL_SetRenderDrawColor(r_, clear.r, clear.g, clear.b, clear.a);
@@ -141,6 +156,17 @@ void Gfx::evict() {
 void Gfx::tris(const std::vector<SDL_Vertex>& v, const std::vector<int>& idx) {
   if (v.empty() || idx.empty()) return;
   SDL_RenderGeometry(r_, nullptr, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size()));
+}
+
+void Gfx::texTris(SDL_Texture* t, std::vector<SDL_Vertex>& v, const std::vector<int>& idx) {
+  // Rounding can put a corner a hair outside the texture, and SDL2 then refuses the whole draw call
+  // (sdl2-compat doesn't): on the console the picture would simply be missing.
+  for (auto& p : v) {
+    p.tex_coord.x = std::min(1.f, std::max(0.f, p.tex_coord.x));
+    p.tex_coord.y = std::min(1.f, std::max(0.f, p.tex_coord.y));
+  }
+  if (SDL_RenderGeometry(r_, t, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size())) != 0 && lint_)
+    lintFail(std::string("a picture could not be drawn: ") + SDL_GetError());
 }
 
 void Gfx::rect(float x, float y, float w, float h, Color c) {
@@ -186,7 +212,8 @@ void Gfx::rrectLine(float x, float y, float w, float h, float r, float thick, Co
   thread_local std::vector<int> idx;
   outer.clear(); inner.clear(); v.clear(); idx.clear();
   perimeter(x, y, w, h, r, 6, outer);
-  perimeter(x + thick, y + thick, w - thick * 2, h - thick * 2, std::max(0.f, r - thick), 6, inner);
+  // Not 0: perimeter() uses fewer points for square corners, and the two rings have to match.
+  perimeter(x + thick, y + thick, w - thick * 2, h - thick * 2, r < 0.5f ? 0.f : std::max(0.5f, r - thick), 6, inner);
   if (outer.size() != inner.size()) return;
   for (auto& p : outer) v.push_back({p, sc(c), {0, 0}});
   for (auto& p : inner) v.push_back({p, sc(c), {0, 0}});
@@ -289,9 +316,13 @@ void Gfx::clip(float x, float y, float w, float h) {
   SDL_Rect rc{static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::ceil(w)),
               static_cast<int>(std::ceil(h))};
   SDL_RenderSetClipRect(r_, &rc);
+  lintScroll_ = true;
 }
 
-void Gfx::unclip() { SDL_RenderSetClipRect(r_, nullptr); }
+void Gfx::unclip() {
+  SDL_RenderSetClipRect(r_, nullptr);
+  lintScroll_ = false;
+}
 
 // ---- images -----------------------------------------------------------------
 
@@ -343,7 +374,7 @@ void Gfx::imageRound(SDL_Texture* t, int tw, int th, float x, float y, float w, 
   for (int i = 0; i < n; ++i) idx.insert(idx.end(), {0, 1 + i, 1 + (i + 1) % n});
   SDL_SetTextureColorMod(t, 255, 255, 255);
   SDL_SetTextureAlphaMod(t, 255);
-  SDL_RenderGeometry(r_, t, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size()));
+  texTris(t, v, idx);
 }
 
 void Gfx::contain(SDL_Texture* t, int tw, int th, float x, float y, float w, float h, float alpha) {
@@ -386,7 +417,7 @@ void Gfx::imageFeather(SDL_Texture* t, int tw, int th, float x, float y, float w
     }
   SDL_SetTextureColorMod(t, 255, 255, 255);
   SDL_SetTextureAlphaMod(t, 255);
-  SDL_RenderGeometry(r_, t, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size()));
+  texTris(t, v, idx);
 }
 
 float Gfx::logo(float cx, float cy, float h, float alpha) {
@@ -545,12 +576,11 @@ Vec2 Gfx::text(const std::string& s, float x, float y, const TextStyle& st) {
   if (s.empty() || st.color.a == 0) return {};
   TTF_Font* f = font(st);
   if (!f) return {};
-  if (lint_ && lintMute_ == 0) {
+  if (lint_ && lintMute_ == 0 && st.color.a > 40) {
     Vec2 lm = measure(s, st);
     float bx = x, bw = lm.x;
     if (st.wrap > 0) {
-      bw = st.wrap;
-      bx = st.align == Align::Center ? x - st.wrap / 2 : st.align == Align::Right ? x - st.wrap : x;
+      bx = st.align == Align::Center ? x - lm.x / 2 : st.align == Align::Right ? x - lm.x : x;
     } else if (st.align == Align::Center) {
       bx = x - lm.x / 2;
     } else if (st.align == Align::Right) {

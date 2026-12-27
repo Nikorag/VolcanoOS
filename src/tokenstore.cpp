@@ -2,6 +2,8 @@
 
 #include <sys/stat.h>
 
+#include <cstdlib>
+
 #include "util.hpp"
 
 #ifndef _WIN32
@@ -23,6 +25,16 @@ namespace tokenstore {
 
 static fs::path tokenFile() { return dataDir() / "token"; }
 
+#ifdef __APPLE__
+// There is one Keychain item per user, not per data directory. A run pointed at its own data
+// directory (tests, a second profile, a local server) must never read, replace or clear the
+// player's real sign-in, so it keeps its credentials in that directory instead.
+static bool useKeychain() {
+  const char* o = std::getenv("VOS_DATA_DIR");
+  return !(o && *o);
+}
+#endif
+
 static std::optional<std::string> fileLoad() {
   std::string s;
   if (!readFile(tokenFile(), s)) return std::nullopt;
@@ -41,14 +53,15 @@ static bool fileSave(const std::string& token) {
 
 std::optional<std::string> load() {
 #ifdef __APPLE__
-  if (auto t = keychainLoad()) return t;
+  if (useKeychain())
+    if (auto t = keychainLoad()) return t;
 #endif
   return fileLoad();
 }
 
 bool save(const std::string& token) {
 #ifdef __APPLE__
-  if (keychainSave(token)) {
+  if (useKeychain() && keychainSave(token)) {
     std::error_code ec;
     fs::remove(tokenFile(), ec);
     return true;
@@ -59,7 +72,7 @@ bool save(const std::string& token) {
 
 void clear() {
 #ifdef __APPLE__
-  keychainClear();
+  if (useKeychain()) keychainClear();
 #endif
   std::error_code ec;
   fs::remove(tokenFile(), ec);

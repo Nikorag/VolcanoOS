@@ -16,6 +16,7 @@
 #include "art.hpp"
 #include "gfx.hpp"
 #include "input.hpp"
+#include "installer.hpp"
 #include "runner.hpp"
 #include "util.hpp"
 
@@ -28,6 +29,7 @@ struct AppLaunch {
   fs::path workdir;
   std::vector<std::string> args;  // joined and quoted by the launcher
   GameProcess::Env env;
+  std::string log = "mpv.log";     // file name in the logs folder
 };
 
 struct AppContext {
@@ -44,6 +46,10 @@ struct AppContext {
   std::function<bool(const AppLaunch&)> launch;
   std::function<void(const std::string& title, const std::string& msg, const std::string& okLabel,
                      std::function<void()> onOk)> confirm;
+  std::function<fs::path(const std::string& slug)> installDir;  // where an installable app is; empty if it isn't
+  std::function<void()> leave;     // close the app's screen, back to Home
+  std::function<void()> stop;      // end the running session, as if the player had chosen to
+  std::function<bool()> stopping;  // the session that just ended was stopped on purpose
 };
 
 class AppModule {
@@ -55,6 +61,15 @@ class AppModule {
     std::string blurb;    // a few lines on Home
     std::string artUrl;   // file:// URL of the tile artwork ("" = generated placeholder)
     Color accent;
+  };
+
+  // For an app that isn't part of Volcano OS: where to get it. The launcher shows it on Home as not
+  // installed, and handles installing, updating and removing it.
+  struct Package {
+    InstallSource source;
+    uint64_t approxBytes = 0;  // shown before the real size is known
+    std::string unsupported;   // why it can't run on this machine; empty = it can
+    std::string credit;        // whose it is
   };
 
   explicit AppModule(AppContext& c) : c_(c) {}
@@ -74,12 +89,20 @@ class AppModule {
   virtual void demoScreen(const std::string& variant) {}
   // "Signed in as ..." style line for Home's status card; empty = none.
   virtual std::string status() const { return {}; }
+  virtual const Package* package() const { return nullptr; }  // null = built in
+  virtual void openGuide() { open(); }                        // "How it works" in the app's menu
 
   // ---- playback session (the app launched a player through AppContext::launch) ------------------
   // A press arrived while the player has the screen. Return true if it was used.
   virtual bool sessionAction(Action a) { return false; }
   virtual void sessionTick(double now) {}
   virtual void sessionEnded(int exitCode) {}
+  // The Guide button belongs to the app while it runs (it still sees every press itself); the Volcano OS
+  // menu is then on Start + Select only.
+  virtual bool ownsGuideButton() const { return false; }
+  // An app with no on-screen keyboard: the command that types its standard input into the focused window.
+  // Not empty = the in-game menu offers "Type text".
+  virtual std::vector<std::vector<std::string>> typeSteps() const { return {}; }
   // Short line for the in-game menu ("Episode 3 · 12:41 / 44:10").
   virtual std::string sessionStatus() const { return {}; }
 

@@ -1,6 +1,6 @@
 # Volcano OS SD-card image
 
-Builds a flashable image: Raspberry Pi OS Lite (bookworm, 64-bit) with the desktop
+Builds a flashable image: Raspberry Pi OS Lite (Debian 13 "trixie", 64-bit) with the desktop
 stripped out, booting straight into Volcano OS, a standalone console for Zonto Games. Supports Raspberry Pi
 3, 4, 5 and Zero 2 W.
 
@@ -15,10 +15,11 @@ What's in it:
 
 ## Build
 
-Needs Docker (Docker Desktop on macOS, or a Linux machine), about 15 GB free, and a
-first build takes 30 to 90 minutes.
+Needs Docker (Docker Desktop on macOS, or a Linux machine) or Podman running as root, and about
+15 GB free. It takes about 10 minutes on a recent Arm Mac, and much longer on an x86 machine.
 
     ./image/build.sh
+    DOCKER=podman ./image/build.sh
 
 The result is `image/out/<date>-volcano-os.img.xz`. Options (environment variables):
 
@@ -26,8 +27,8 @@ The result is `image/out/<date>-volcano-os.img.xz`. Options (environment variabl
 |---|---|---|
 | `VOLCANO_COUNTRY` | `GB` | Wi-Fi regulatory country. Wrong values hide channels. |
 | `VOLCANO_TZ` | `Europe/London` | Timezone |
-| `VOLCANO_SSH` | `0` | `1` enables the SSH server (there is no password, so add an SSH key, e.g. via Raspberry Pi Imager's OS customisation) |
-| `PIGEN_REF` | `bookworm-arm64` | pi-gen branch to build with |
+| `VOLCANO_SSH` | `1` | SSH is on from first boot: `ssh zonto@volcano.local`, password `zonto`, with `sudo`. Anyone on your network can use that password, so change it with `passwd`. `0` leaves SSH off |
+| `PIGEN_REF` | `arm64` | pi-gen branch to build with (Debian 13). If you built an earlier version, delete `image/work` first. |
 
 The launcher source is snapshotted from your working tree (tracked and untracked,
 minus gitignored files) and compiled inside the image, so a build always matches
@@ -58,7 +59,7 @@ grows to fill the card on first boot.
 - **Native games must exist for `linux/aarch64`.** Web games work everywhere.
 - **Bluetooth keyboards/mice that need a PIN** can't be paired from the launcher (controllers use "just works" pairing and are fine). Pair those from a console with `bluetoothctl` (Ctrl+Alt+F2 on a USB keyboard, log in as `volcano`, no password).
 - Enterprise (802.1X) Wi-Fi isn't supported.
-- **Not yet tested on hardware.** The launcher compiles on Debian bookworm arm64 and the Wi-Fi/Bluetooth parsing is tested against fake `nmcli`/`bluetoothctl` output, but this image recipe has not been built end to end or booted on a Pi. Expect to iterate on the first build.
+- **Lightly tested on hardware.** On a Raspberry Pi 5 it boots, draws, joins Wi-Fi, signs in and runs web games. Not confirmed there yet: controllers over Bluetooth with the lasting-pairing setting, Godot games with the libEGL in `files/egl`, HDMI sound, and chiaki-ng's video.
 
 ## Debugging
 

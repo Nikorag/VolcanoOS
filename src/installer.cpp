@@ -2,12 +2,14 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
 #include "extract.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "runner.hpp"
 #include "sha256.hpp"
 
 namespace vos {
@@ -101,21 +103,48 @@ std::shared_ptr<InstallJob> Installer::job(const std::string& slug) const {
   return it == jobs_.end() ? nullptr : it->second;
 }
 
-bool Installer::start(const std::string& slug, const std::string&, const BuildInfo& expected) {
+bool Installer::start(const std::string& slug, const std::string& name, const BuildInfo& expected, InstallSource source) {
   std::shared_ptr<InstallJob> j;
   {
     std::lock_guard<std::mutex> l(m_);
     if (jobs_.count(slug)) return false;
     j = std::make_shared<InstallJob>();
     j->slug = slug;
+    j->name = name;
+    j->order = nextOrder_++;
     jobs_[slug] = j;
   }
   j->total.store(expected.sizeBytes);
-  j->worker = std::thread([this, j, expected] {
+  j->worker = std::thread([this, j, expected, source = std::move(source)] {
+    if (!waitTurn(j)) return finish(j, InstallJob::Cancelled, "Cancelled");
     if (demo_) runDemo(j, expected);
-    else runJob(j, expected);
+    else runJob(j, expected, source);
   });
   return true;
+}
+
+std::vector<std::shared_ptr<InstallJob>> Installer::jobs() const {
+  std::vector<std::shared_ptr<InstallJob>> out;
+  {
+    std::lock_guard<std::mutex> l(m_);
+    for (auto& [_, j] : jobs_) out.push_back(j);
+  }
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
+  return out;
+}
+
+// Blocks until every job queued earlier has ended. False if cancelled while waiting.
+bool Installer::waitTurn(const std::shared_ptr<InstallJob>& job) {
+  for (;;) {
+    if (job->cancel.load()) return false;
+    bool first = true;
+    {
+      std::lock_guard<std::mutex> l(m_);
+      for (auto& [_, j] : jobs_) first = first && !(j->order < job->order && j->active());
+    }
+    if (first) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  }
 }
 
 void Installer::cancel(const std::string& slug) {
@@ -136,14 +165,15 @@ bool Installer::uninstall(const std::string& slug) {
   return !ec;
 }
 
-void Installer::finish(const std::shared_ptr<InstallJob>& job, InstallJob::Phase p, const std::string& msg) {
+void Installer::finish(const std::shared_ptr<InstallJob>& job, InstallJob::Phase p, const std::string& msg, const Installed* target) {
   job->setMessage(msg);
   job->phase.store(p);
   std::string slug = job->slug;
-  main_.post([this, slug, p, msg] {
+  main_.post([this, slug, p, msg, now = target ? *target : Installed{}] {
     std::shared_ptr<InstallJob> j;
     {
       std::lock_guard<std::mutex> l(m_);
+      if (!now.slug.empty()) installed_[slug] = now;
       auto it = jobs_.find(slug);
       if (it != jobs_.end()) {
         j = it->second;
@@ -155,7 +185,54 @@ void Installer::finish(const std::shared_ptr<InstallJob>& job, InstallJob::Phase
   });
 }
 
-void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
+// An AppImage unpacks itself: `--appimage-extract` writes squashfs-root/ into the current folder. (Running
+// it packed would need FUSE, and would unpack again on every launch.) Empty = ok.
+static std::string unpackAppImage(const fs::path& file, const fs::path& dest, InstallJob& job, uint64_t expectBytes) {
+#ifdef _WIN32
+  return "AppImages only run on Linux";
+#else
+  std::error_code ec;
+  fs::create_directories(dest, ec);
+  chmod(file.string().c_str(), 0700);
+  GameProcess p;
+  std::string err;
+  if (!p.spawnArgv(fs::absolute(file), dest, {"--appimage-extract"}, dataDir() / "logs" / "unpack.log", err)) return err;
+  job.total.store(expectBytes);
+  int code = 0;
+  for (int i = 0; !p.poll(code); ++i) {
+    if (job.cancel.load()) {
+      p.forceKill();
+      while (!p.poll(code)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      return {};
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (i % 5) continue;
+    uint64_t n = 0;
+    std::error_code e2;
+    for (fs::recursive_directory_iterator it(dest, e2), end; !e2 && it != end; it.increment(e2)) {
+      std::error_code e3;
+      if (it->is_regular_file(e3) && !it->is_symlink(e3)) n += static_cast<uint64_t>(it->file_size(e3));
+    }
+    job.done.store(std::min(n, expectBytes));
+  }
+  if (code != 0 || !fs::is_directory(dest / "squashfs-root", ec)) return "the package could not be opened (code " + std::to_string(code) + ")";
+  return {};
+#endif
+}
+
+// Make `dir`/`sub` the whole of `dir`.
+static bool hoist(const fs::path& dir, const std::string& sub) {
+  std::error_code ec;
+  const fs::path tmp = dir.string() + ".top";
+  fs::remove_all(tmp, ec);
+  fs::rename(dir / sub, tmp, ec);
+  if (ec) return false;
+  fs::remove_all(dir, ec);
+  fs::rename(tmp, dir, ec);
+  return !ec;
+}
+
+void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected, const InstallSource& source) {
   const std::string slug = job->slug;
   Installed target;
   target.slug = slug;
@@ -181,7 +258,7 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
     if (job->cancel.load()) return finish(job, InstallJob::Cancelled, "Cancelled");
 
     uint64_t have = fs::exists(part, ec) ? static_cast<uint64_t>(fs::file_size(part, ec)) : 0;
-    auto dl = api_.buildDownload(slug);
+    auto dl = source.resolve ? source.resolve() : api_.buildDownload(slug);
     if (!dl.ok) {
       if (dl.status == 401 || dl.status == 403 || dl.status == 404) return finish(job, InstallJob::Failed, dl.error);
       lastError = dl.error;
@@ -205,6 +282,13 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
       fs::remove(part, ec);
       have = 0;
     }
+    // The rest of the archive, plus the unpacked copy that sits beside it until the end. The unpacked
+    // size isn't known yet: 1.6x the archive is typical for game data.
+    if (const fs::space_info sp = fs::space(root, ec); !ec) {
+      const uint64_t need = expected.sizeBytes - have + (source.unpackedBytes ? source.unpackedBytes : expected.sizeBytes / 10 * 16);
+      if (sp.available < need)
+        return finish(job, InstallJob::Failed, "Not enough space. Needs about " + humanBytes(need) + ", " + humanBytes(sp.available) + " free.");
+    }
     if (have == expected.sizeBytes && have > 0) {
       downloaded = true;
       break;
@@ -214,6 +298,7 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
     job->done.store(have);
     DownloadRequest rq;
     rq.url = dl.value.url;
+    rq.bearer = dl.value.bearer;
     rq.file = part;
     rq.resumeFrom = have;
     rq.cancel = &job->cancel;
@@ -271,7 +356,20 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
   job->total.store(static_cast<uint64_t>(fs::file_size(part, ec)));
   logf("unpacking %s (%llu bytes) into %s", part.string().c_str(),
        static_cast<unsigned long long>(job->total.load()), incoming.string().c_str());
-  ExtractResult x = extractArchive(part, incoming, [&](uint64_t consumed) { job->done.store(consumed); }, &job->cancel);
+  std::string keep = source.subdir;
+  ExtractResult x;
+  if (source.format == InstallSource::AppImage) {
+    x.error = unpackAppImage(part, incoming, *job, source.unpackedBytes ? source.unpackedBytes : job->total.load() * 3);
+    x.cancelled = job->cancel.load();
+    x.ok = x.error.empty() && !x.cancelled;
+    keep = "squashfs-root";
+  } else {
+    x = extractArchive(part, incoming, [&](uint64_t consumed) { job->done.store(consumed); }, &job->cancel);
+  }
+  if (x.ok && !keep.empty() && !hoist(incoming, keep)) {
+    x.ok = false;
+    x.error = "it doesn't contain " + keep;
+  }
   if (x.cancelled) {
     fs::remove_all(incoming, ec);
     return finish(job, InstallJob::Cancelled, "Cancelled");
@@ -292,6 +390,13 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
 #ifndef _WIN32
   if (fs::is_regular_file(exe, ec)) chmod(exe.string().c_str(), 0755);
 #endif
+  if (source.check) {
+    if (const std::string why = source.check(incoming); !why.empty()) {
+      fs::remove_all(incoming, ec);
+      fs::remove(part, ec);
+      return finish(job, InstallJob::Failed, why);
+    }
+  }
   fs::remove_all(finalDir, ec);
   fs::rename(incoming, finalDir, ec);
   if (ec) {
@@ -308,11 +413,7 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected) {
     if (d.is_directory() && d.path() != finalDir) fs::remove_all(d.path(), ec);
   }
   fs::remove(part, ec);
-  {
-    std::lock_guard<std::mutex> l(m_);
-    installed_[slug] = target;
-  }
-  finish(job, InstallJob::Done, "Installed " + target.version);
+  finish(job, InstallJob::Done, "Installed " + target.version, &target);
 }
 
 // Offline demo: walks the same phases with fake progress so the UI can be
@@ -340,11 +441,7 @@ void Installer::runDemo(std::shared_ptr<InstallJob> job, BuildInfo expected) {
   t.slug = job->slug;
   t.version = expected.version;
   t.exePath = expected.exePath;
-  {
-    std::lock_guard<std::mutex> l(m_);
-    installed_[job->slug] = t;
-  }
-  finish(job, InstallJob::Done, "Installed " + expected.version + " (demo)");
+  finish(job, InstallJob::Done, "Installed " + expected.version + " (demo)", &t);
 }
 
 }  // namespace vos

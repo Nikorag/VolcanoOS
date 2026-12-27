@@ -1,13 +1,13 @@
 # Testing Volcano OS in UTM (no Pi needed)
 
-The Pi image is Debian bookworm arm64 plus the files in `image/stage-volcano/`, so a Debian 12 arm64
+The Pi image is Debian 13 (trixie) arm64 plus the files in `image/stage-volcano/`, so a Debian 13 arm64
 VM provisioned with the same files behaves the same way: same SDL2/SDL_ttf/FreeType versions, same
 cage + Chromium + NetworkManager + Plymouth setup. On an Apple Silicon Mac it runs near-native.
 
 ## One-time setup
 
 1. UTM -> **Create a New Virtual Machine** -> **Virtualize** -> **Linux**.
-   Use the [Debian 12 arm64 netinst ISO](https://www.debian.org/distrib/netinst) (arm64).
+   Use the [Debian 13 arm64 netinst ISO](https://www.debian.org/distrib/netinst) (arm64).
    4 GB RAM, 4 cores, 16 GB disk.
 2. Before first boot, edit the VM -> **Display**: set the emulated display card to **virtio-gpu-gl-pci**
    (GPU-accelerated; the same Mesa/GLES path as the Pi). Add a **Sound** device if you want audio.

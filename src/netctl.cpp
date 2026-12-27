@@ -12,17 +12,8 @@
 #include <set>
 #include <thread>
 
+#include "cmd.hpp"
 #include "util.hpp"
-
-#ifndef _WIN32
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern "C" char** environ;
-#endif
 
 namespace vos {
 
@@ -38,20 +29,6 @@ std::vector<std::string> splitTerse(const std::string& line) {
 }
 
 namespace {
-
-std::vector<std::string> lines(const std::string& s) {
-  std::vector<std::string> out;
-  size_t p = 0;
-  while (p <= s.size()) {
-    size_t n = s.find('\n', p);
-    std::string l = s.substr(p, n == std::string::npos ? std::string::npos : n - p);
-    if (!l.empty() && l.back() == '\r') l.pop_back();
-    if (!l.empty()) out.push_back(l);
-    if (n == std::string::npos) break;
-    p = n + 1;
-  }
-  return out;
-}
 
 bool validMac(const std::string& m) {
   if (m.size() != 17) return false;
@@ -69,101 +46,6 @@ NetOp fail(std::string e) { return NetOp{false, std::move(e)}; }
 NetOp good() { return NetOp{true, {}}; }
 
 #ifndef _WIN32
-
-std::atomic<bool> g_cancel{false};
-
-struct CmdResult {
-  int code = -1;  // exit status, -1 = could not run, -2 = timed out
-  std::string out;
-};
-
-// Runs argv (no shell) with stdout+stderr captured. LC_ALL=C keeps the tools'
-// output unlocalised so the parsing below is stable.
-CmdResult runCmd(const std::vector<std::string>& args, double timeoutSec) {
-  CmdResult r;
-  if (g_cancel) return r;
-  int pipefd[2];
-  if (pipe(pipefd) != 0) return r;
-
-  posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-  posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-  posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
-  posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-  posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-
-  std::vector<std::string> envStore;
-  for (char** e = environ; e && *e; ++e)
-    if (std::strncmp(*e, "LC_ALL=", 7) != 0 && std::strncmp(*e, "LANG=", 5) != 0) envStore.push_back(*e);
-  envStore.push_back("LC_ALL=C");
-  std::vector<char*> cenv;
-  for (auto& s : envStore) cenv.push_back(s.data());
-  cenv.push_back(nullptr);
-  std::vector<std::string> a = args;
-  std::vector<char*> cargv;
-  for (auto& s : a) cargv.push_back(s.data());
-  cargv.push_back(nullptr);
-
-  pid_t pid = 0;
-  int rc = posix_spawnp(&pid, cargv[0], &fa, nullptr, cargv.data(), cenv.data());
-  posix_spawn_file_actions_destroy(&fa);
-  ::close(pipefd[1]);
-  if (rc != 0) {
-    ::close(pipefd[0]);
-    return r;
-  }
-
-  double deadline = nowSeconds() + timeoutSec;
-  bool timedOut = false;
-  char buf[4096];
-  for (;;) {
-    double left = deadline - nowSeconds();
-    if (left <= 0 || g_cancel) {
-      timedOut = true;
-      break;
-    }
-    pollfd p{pipefd[0], POLLIN, 0};
-    int n = poll(&p, 1, static_cast<int>(std::min(left, 1.0) * 1000) + 1);
-    if (n < 0 && errno == EINTR) continue;
-    if (n > 0) {
-      ssize_t k = ::read(pipefd[0], buf, sizeof buf);
-      if (k > 0) {
-        if (r.out.size() < (1u << 20)) r.out.append(buf, static_cast<size_t>(k));
-        continue;
-      }
-      break;  // EOF (or error): the child closed its end
-    }
-  }
-  ::close(pipefd[0]);
-  if (timedOut) kill(pid, SIGKILL);
-  int status = 0;
-  waitpid(pid, &status, 0);
-  if (timedOut) r.code = -2;
-  else if (WIFEXITED(status)) r.code = WEXITSTATUS(status);
-  else r.code = -1;
-
-  // bluetoothctl decorates output with ANSI colour and readline markers.
-  std::string clean;
-  for (size_t i = 0; i < r.out.size(); ++i) {
-    unsigned char c = static_cast<unsigned char>(r.out[i]);
-    if (c == 0x1b && i + 1 < r.out.size() && r.out[i + 1] == '[') {
-      i += 2;
-      while (i < r.out.size() && !(r.out[i] >= '@' && r.out[i] <= '~')) ++i;
-    } else if (c == 0x01 || c == 0x02 || c == '\r') {
-      continue;
-    } else {
-      clean += static_cast<char>(c);
-    }
-  }
-  r.out = std::move(clean);
-  return r;
-}
-
-std::string firstLine(const std::string& s) {
-  auto l = lines(s);
-  return l.empty() ? std::string() : trim(l[0]);
-}
 
 // ---- NetworkManager + BlueZ --------------------------------------------------
 
@@ -345,17 +227,31 @@ class SystemNetCtl : public NetCtl {
     return out;
   }
 
+  // Paired but not bonded = no key was kept: BlueZ says "Connected" but refuses the controller's buttons.
+  // The image sets AlwaysPairable in main.conf, without which pairing from one-off commands ends up like this.
+  static bool bonded(const std::string& mac) {
+    return runCmd({"bluetoothctl", "info", mac}, 6).out.find("Bonded: no") == std::string::npos;
+  }
+
   NetOp btPair(const std::string& mac) override {
     if (!validMac(mac)) return fail("BAD DEVICE ADDRESS");
+    // Trust first: a controller opens its button channel the moment pairing ends, and BlueZ may turn
+    // that away from a device it doesn't trust, which leaves it "connected" with no buttons.
+    runCmd({"bluetoothctl", "trust", mac}, 8);
     // NoInputNoOutput = "just works" pairing, which is what controllers use.
     CmdResult r = runCmd({"bluetoothctl", "--agent", "NoInputNoOutput", "pair", mac}, 35);
     if (r.code != 0 || r.out.find("Failed to pair") != std::string::npos) return fail(btError(r));
+    if (!bonded(mac)) {  // pairing it again needs a clean start
+      runCmd({"bluetoothctl", "remove", mac}, 12);
+      return fail("PAIRING WAS NOT SAVED. PUT IT IN PAIRING MODE AND TRY AGAIN");
+    }
     runCmd({"bluetoothctl", "trust", mac}, 8);  // so it reconnects by itself next time
     return btConnect(mac);
   }
 
   NetOp btConnect(const std::string& mac) override {
     if (!validMac(mac)) return fail("BAD DEVICE ADDRESS");
+    if (!bonded(mac)) return fail("PAIRING WAS NOT SAVED. FORGET IT, THEN PAIR IT AGAIN");
     CmdResult r = runCmd({"bluetoothctl", "connect", mac}, 25);
     if (r.code == 0 && r.out.find("Failed to connect") == std::string::npos) return good();
     return fail(btError(r));
@@ -607,9 +503,7 @@ class DemoNetCtl : public NetCtl {
 }  // namespace
 
 void netctlShutdown() {
-#ifndef _WIN32
-  g_cancel = true;
-#endif
+  cmdCancelAll();
 }
 
 std::unique_ptr<NetCtl> createNetCtl(bool demo) {

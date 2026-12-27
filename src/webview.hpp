@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "util.hpp"
+
 namespace vos {
 
 class WebView {
@@ -30,6 +32,8 @@ class WebView {
 };
 
 std::unique_ptr<WebView> createWebView();
+// A Chromium-family browser on this machine (VOS_BROWSER overrides), or empty.
+fs::path findBrowser();
 
 #ifdef __APPLE__
 std::unique_ptr<WebView> createNativeWebView();  // webview_mac.mm

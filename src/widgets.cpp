@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "qr.hpp"
+#include "util.hpp"
+
 namespace vos::ui {
 
 float easeOut(float t) {
@@ -161,6 +164,10 @@ float glyph(Gfx& g, PadStyle style, Action a, float x, float y, float size, floa
 
 }  // namespace
 
+float buttonGlyph(Gfx& g, PadStyle style, Action a, float x, float y, float size) {
+  return glyph(g, style == PadStyle::Keyboard ? PadStyle::Xbox : style, a, x, y, size, 1, true);
+}
+
 // Button prompts are no longer shown anywhere (the UI is driven by focus alone).
 float promptWidth(Gfx&, PadStyle, Action, const std::string&, float) { return 0; }
 
@@ -271,6 +278,48 @@ void icon(Gfx& g, Icon ic, float cx, float cy, float size, Color c) {
     case Icon::Quit:
       L(6, 6, 18, 18); L(18, 6, 6, 18);
       break;
+    case Icon::Speaker:
+      L(3, 9, 7, 9); L(7, 9, 12, 5); L(12, 5, 12, 19); L(12, 19, 7, 15); L(7, 15, 3, 15); L(3, 15, 3, 9);
+      P(12, 12, 4, -0.9f, 0.9f); P(12, 12, 8, -0.9f, 0.9f);
+      break;
+    case Icon::Display:
+      g.rrectLine(cx - 10 * u, cy - 9 * u, 20 * u, 14 * u, 2 * u, t, c); L(12, 17, 12, 21); L(8, 21, 16, 21);
+      break;
+    case Icon::Storage:
+      g.rrectLine(cx - 9 * u, cy - 9 * u, 18 * u, 8 * u, 2 * u, t, c); g.rrectLine(cx - 9 * u, cy + 1 * u, 18 * u, 8 * u, 2 * u, t, c);
+      g.circle(cx - 5 * u, cy - 5 * u, 1.3f * u, c); g.circle(cx - 5 * u, cy + 5 * u, 1.3f * u, c);
+      break;
+    case Icon::Server:
+      g.rrectLine(cx - 9 * u, cy - 9 * u, 18 * u, 8 * u, 2 * u, t, c); g.rrectLine(cx - 9 * u, cy + 1 * u, 18 * u, 8 * u, 2 * u, t, c);
+      L(6, 7, 11, 7); L(6, 17, 11, 17); g.circle(cx + 5 * u, cy - 5 * u, 1.3f * u, c); g.circle(cx + 5 * u, cy + 5 * u, 1.3f * u, c);
+      break;
+    case Icon::Download:
+      L(12, 3, 12, 15); L(7, 10, 12, 15); L(17, 10, 12, 15); L(4, 20, 20, 20);
+      break;
+    case Icon::Bell:
+      P(12, 9, 6, PI, PI * 2); L(6, 9, 6, 13); L(18, 9, 18, 13); L(6, 13, 4, 17); L(18, 13, 20, 17); L(4, 17, 20, 17); P(12, 18.5f, 2, 0.2f, PI - 0.2f);
+      break;
+    case Icon::Bag:
+      g.rrectLine(cx - 8 * u, cy - 4 * u, 16 * u, 14 * u, 2.5f * u, t, c); P(12, 8, 4, PI, PI * 2);
+      break;
+    case Icon::Trash:
+      L(4, 6, 20, 6); L(9, 6, 9, 3); L(9, 3, 15, 3); L(15, 3, 15, 6); L(6, 6, 7, 21); L(18, 6, 17, 21); L(7, 21, 17, 21);
+      break;
+    case Icon::Search:
+      g.ring(cx - 1.5f * u, cy - 1.5f * u, 7 * u, t, c); L(15.5f, 15.5f, 21, 21);
+      break;
+    case Icon::Check: L(5, 12.5f, 10, 17.5f); L(10, 17.5f, 19, 7); break;
+    case Icon::Star:
+      for (int i = 0; i < 5; ++i) {
+        auto at = [&](int k) { float a = -PI / 2 + k * PI / 5, r = k % 2 ? 4.2f : 10.f; return SDL_FPoint{12 + r * std::cos(a), 12.6f + r * std::sin(a)}; };
+        SDL_FPoint a = at(2 * i), b = at(2 * i + 1), d = at(2 * i + 2);
+        L(a.x, a.y, b.x, b.y); L(b.x, b.y, d.x, d.y);
+      }
+      break;
+    case Icon::Chip:
+      g.rrectLine(cx - 6.5f * u, cy - 6.5f * u, 13 * u, 13 * u, 2 * u, t, c);
+      for (int i = -1; i <= 1; ++i) { L(12 + i * 4.f, 2, 12 + i * 4.f, 5.5f); L(12 + i * 4.f, 18.5f, 12 + i * 4.f, 22); L(2, 12 + i * 4.f, 5.5f, 12 + i * 4.f); L(18.5f, 12 + i * 4.f, 22, 12 + i * 4.f); }
+      break;
   }
 }
 
@@ -329,6 +378,136 @@ void placeholder(Gfx& g, float x, float y, float w, float h, const std::string& 
   ts.color = t.alpha(0.85f * alpha);
   Vec2 m = g.measure(initials, ts);
   g.text(initials, x + w / 2, y + (h - m.y) / 2, ts);
+}
+
+TextStyle label(float size, Color c, bool bold, Align align) {
+  TextStyle t;
+  t.font = Font::Head;
+  t.size = size;
+  t.color = c;
+  t.bold = bold;
+  t.align = align;
+  return t;
+}
+
+void avatar(Gfx& g, float cx, float cy, float r, const std::string& tag, Color accent, SDL_Texture* tex, int tw, int th) {
+  const float in = r - std::max(2.f, r * 0.12f);
+  g.circle(cx, cy, r, accent);
+  if (tex) {
+    g.imageRound(tex, tw, th, cx - in, cy - in, in * 2, in * 2, in, 1.f);
+    return;
+  }
+  g.circle(cx, cy, in, Color(42, 26, 18));
+  TextStyle t = label(r * 0.86f, Color(255, 138, 85), true, Align::Center);
+  // First character, not first byte: tags may be UTF-8.
+  size_t n = 1;
+  while (n < tag.size() && (static_cast<unsigned char>(tag[n]) & 0xC0) == 0x80) ++n;
+  const std::string s = tag.empty() ? "?" : upper(tag.substr(0, n));
+  g.text(s, cx, cy - g.measure(s, t).y / 2, t);
+}
+
+bool qr(Gfx& g, const std::string& text, float x, float y, float size) {
+  static std::string cachedFor;
+  static QrCode code;
+  if (text != cachedFor) {
+    cachedFor = text;
+    code = encodeQr(text, true);
+    if (code.size == 0) code = encodeQr(text, false);
+  }
+  if (code.size == 0) return false;
+  // Whole device pixels per module, or neighbouring modules show hairline seams.
+  const int n = code.size + 8;
+  const float px = 1.f / g.scale(), m = std::max(1.f, std::floor(size * g.scale() / n)) * px;
+  const float pad = std::round((size - m * code.size) / 2 * g.scale()) * px;
+  const float ox = std::round(x * g.scale()) * px + pad, oy = std::round(y * g.scale()) * px + pad;
+  g.rrect(x, y, size, size, 10, Color(255, 255, 255));
+  for (int r = 0; r < code.size; ++r)
+    for (int c = 0; c < code.size;) {
+      if (!code.dark(c, r)) { ++c; continue; }
+      int e = c;
+      while (e < code.size && code.dark(e, r)) ++e;
+      g.rect(ox + c * m, oy + r * m, (e - c) * m, m, Color(0, 0, 0));
+      c = e;
+    }
+  return true;
+}
+
+void option(Gfx& g, const Option& o, float x, float y, float w, bool focus) {
+  if (o.kind == Option::Header) {
+    g.text(o.label, x + 8, y + 12, label(20, theme::dim));
+    return;
+  }
+  const float h = o.height() - 10, r = 24, cy = y + h / 2;
+  const float a = o.enabled ? 1.f : 0.45f;
+  g.rrect(x, y, w, h, r, Color(255, 244, 236, focus ? 26 : 11));
+  if (focus) focusRing(g, x, y, w, h, r);
+  else g.rrectLine(x, y, w, h, r, 1.2f, theme::line);
+
+  float right = x + w - 30;  // left edge of the control
+  switch (o.kind) {
+    case Option::Toggle:
+      right -= 68;
+      toggleSwitch(g, right, cy - 19, o.on, a);
+      break;
+    case Option::Slider: {
+      const std::string v = std::to_string(o.value) + "%";
+      g.text(v, right, cy - g.measure(v, label(20, theme::text)).y / 2, label(20, theme::text.alpha(a), true, Align::Right));
+      const float bw = std::min(360.f, w * 0.34f), bx = right - 76 - bw;
+      progressBar(g, bx, cy - 5, bw, 10, o.value / 100.f, theme::magma.alpha(a), Color(247, 241, 236, 40));
+      g.circle(bx + bw * o.value / 100.f, cy, focus ? 14.f : 11.f, Color(255, 255, 255).alpha(a));
+      right = bx - 14;
+      break;
+    }
+    case Option::Choice: {
+      TextStyle t = label(21, theme::text.alpha(a), true, Align::Center);
+      const float cw = std::min(w * 0.46f, 460.f);
+      const std::string v = g.ellipsize(o.text, t, cw - 90);
+      const float mid = right - cw / 2;
+      g.text(v, mid, cy - g.measure(v, t).y / 2, t);
+      auto chevron = [&](float px, float d, bool live) {
+        Color c = (focus && live ? theme::text : theme::faint).alpha(live ? a : a * 0.35f);
+        g.line(px - 5 * d, cy - 9, px + 4 * d, cy, 2.6f, c);
+        g.line(px + 4 * d, cy, px - 5 * d, cy + 9, 2.6f, c);
+      };
+      chevron(right - cw + 14, -1, !o.atStart);
+      chevron(right - 14, 1, !o.atEnd);
+      right -= cw;
+      break;
+    }
+    case Option::Radio:
+      right -= 30;
+      g.ring(right + 15, cy, 14, 2.4f, (o.on ? theme::magma : theme::faint).alpha(a));
+      if (o.on) g.circle(right + 15, cy, 7.5f, theme::magma.alpha(a));
+      break;
+    case Option::Action:
+      if (!o.text.empty()) {
+        TextStyle t = label(20, theme::dim.alpha(a), false, Align::Right);
+        const std::string v = g.ellipsize(o.text, t, w * 0.45f);
+        g.text(v, right, cy - g.measure(v, t).y / 2, t);
+        right -= g.measure(v, t).x;
+      }
+      break;
+    default: break;
+  }
+  const float tw = right - (x + 30) - 24;
+  TextStyle l = label(23, (o.danger ? theme::err : theme::text).alpha(a));
+  TextStyle s = label(17, theme::faint.alpha(a), false);
+  if (o.sub.empty()) {
+    g.text(g.ellipsize(o.label, l, tw), x + 30, cy - g.measure("A", l).y / 2, l);
+  } else {
+    g.text(g.ellipsize(o.label, l, tw), x + 30, cy - 29, l);
+    g.text(g.ellipsize(o.sub, s, tw), x + 30, cy + 4, s);
+  }
+}
+
+int windowStart(const std::vector<float>& h, int sel, float avail) {
+  int start = 0;
+  for (;; ++start) {
+    float sum = 0;
+    for (int i = start; i <= sel && i < static_cast<int>(h.size()); ++i) sum += h[i];
+    if (sum <= avail || start >= sel) break;
+  }
+  return start;
 }
 
 }  // namespace vos::ui

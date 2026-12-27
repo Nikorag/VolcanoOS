@@ -1,0 +1,62 @@
+diff --git a/src/app/(site)/api/store/products/[slug]/route.ts b/src/app/(site)/api/store/products/[slug]/route.ts
+new file mode 100644
+index 0000000..832372c
+--- /dev/null
++++ b/src/app/(site)/api/store/products/[slug]/route.ts
+@@ -0,0 +1,13 @@
++import { NextResponse } from "next/server";
++
++import { getCatalogue, getProductDetail } from "@/lib/store";
++import { publicListing } from "@/lib/store-format";
++
++/** GET — one published listing: its card fields plus the long-form copy of its store page. Public, like the page. */
++export async function GET(_req: Request, ctx: { params: Promise<{ slug: string }> }) {
++  const { slug } = await ctx.params;
++  const [catalogue, detail] = await Promise.all([getCatalogue(), getProductDetail(slug)]);
++  const game = catalogue.bySlug(slug);
++  if (!game || game.draft || !detail) return NextResponse.json({ error: "No such title in the store." }, { status: 404 });
++  return NextResponse.json({ product: publicListing(game), detail });
++}
+diff --git a/src/app/(site)/api/store/products/route.ts b/src/app/(site)/api/store/products/route.ts
+new file mode 100644
+index 0000000..e554578
+--- /dev/null
++++ b/src/app/(site)/api/store/products/route.ts
+@@ -0,0 +1,18 @@
++import { NextResponse } from "next/server";
++
++import { getCatalogue } from "@/lib/store";
++import { publicListing } from "@/lib/store-format";
++
++/**
++ * GET — every published listing, as the storefront's cards see it.
++ *
++ * For clients that draw their own store (Volcano OS, the console software).
++ * It is the same public data /store renders, so it needs no sign-in and never
++ * says who owns what: a signed-in client compares `gameSlug` with
++ * GET /api/library. Free titles are added with POST /api/store/claim; paid
++ * ones are bought on the website, at /store/<slug>.
++ */
++export async function GET() {
++  const { games } = await getCatalogue();
++  return NextResponse.json({ products: games.filter((g) => !g.draft).map(publicListing) });
++}
+diff --git a/src/lib/store-format.ts b/src/lib/store-format.ts
+index d7a12b0..885afa9 100644
+--- a/src/lib/store-format.ts
++++ b/src/lib/store-format.ts
+@@ -74,6 +74,14 @@ export function nowLabel(game: StoreGame) {
+   return gbp(game.now);
+ }
+ 
++/** A listing as the public JSON API shows it: nothing about who is asking, and nothing about drafts. */
++export function publicListing(game: StoreGame): Omit<StoreGame, "owned" | "draft"> {
++  const listing: Partial<StoreGame> = { ...game };
++  delete listing.owned;
++  delete listing.draft;
++  return listing as Omit<StoreGame, "owned" | "draft">;
++}
++
+ export function gameHref(game: Pick<StoreGame, "slug">) {
+   return `/store/${game.slug}`;
+ }

@@ -1,0 +1,7 @@
+// The Volcano OS launcher (user "volcano") may change the time zone from Settings > Display
+// without a password: there is no keyboard to type one on, and the account hasn't got one.
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.timedate1.set-timezone" && subject.user == "volcano") {
+    return polkit.Result.YES;
+  }
+});

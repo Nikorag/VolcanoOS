@@ -141,7 +141,7 @@ void Background::draw(Gfx& g, double t, float calm) {
     e.y += e.vy * dt;
     e.x += (e.vx + std::sin(e.life * 1.7f + e.phase) * 18) * dt;
     float f = e.life / e.max;
-    float a = std::sin(f * 3.14159f);  // fade in and out
+    float a = std::max(0.f, std::sin(std::min(1.f, f) * 3.14159f));  // a slow frame can overshoot; fade in and out
     float tw = 0.7f + 0.3f * std::sin(e.life * 9 + e.phase);
     g.glow(e.x, e.y, e.size, e.size, Color(255, 150, 50, static_cast<uint8_t>(210 * a * tw)));
     g.glow(e.x, e.y, e.size * 0.35f, e.size * 0.35f, Color(255, 230, 170, static_cast<uint8_t>(255 * a * tw)));

@@ -8,6 +8,8 @@
 // verify -> extract into <version>.incoming -> confirm the executable ->
 // rename into place. An interrupted install therefore never becomes "the"
 // installed version. Cancelling keeps the .part so the next try resumes.
+// Jobs queue: one downloads and unpacks at a time, so an SD card and a home connection
+// aren't split several ways.
 // Save data is never touched: games keep it outside this tree.
 #pragma once
 
@@ -34,7 +36,8 @@ struct Installed {
 
 struct InstallJob {
   enum Phase { Queued, Preparing, Downloading, Verifying, Extracting, Finalizing, Done, Failed, Cancelled };
-  std::string slug;
+  std::string slug, name;
+  uint64_t order = 0;  // place in the queue
   std::atomic<int> phase{Queued};
   std::atomic<uint64_t> done{0}, total{0};
   std::atomic<bool> cancel{false};
@@ -54,6 +57,17 @@ struct InstallJob {
   std::string message_;
 };
 
+// Where a title's build comes from and how it is unpacked. The default is a Zonto game: the store
+// signs a URL for an archive. Apps (see apps.hpp) bring their own.
+struct InstallSource {
+  enum Format { Archive, AppImage };
+  Format format = Archive;
+  std::function<Result<BuildDownload>()> resolve;  // blocking; empty = ask the Zonto API
+  std::string subdir;                              // keep only this folder of an archive, as the top level
+  uint64_t unpackedBytes = 0;                      // 0 = guess from the archive's size
+  std::function<std::string(const fs::path& dir)> check;  // can it run here? "" = yes, else what to tell the player
+};
+
 class Installer {
  public:
   Installer(Api& api, MainQueue& main) : api_(api), main_(main) {}
@@ -66,8 +80,9 @@ class Installer {
   const Installed* installed(const std::string& slug) const;
   std::vector<std::pair<std::string, std::string>> installs() const;  // (slug, version)
   std::shared_ptr<InstallJob> job(const std::string& slug) const;
+  std::vector<std::shared_ptr<InstallJob>> jobs() const;  // oldest first
 
-  bool start(const std::string& slug, const std::string& name, const BuildInfo& expected);
+  bool start(const std::string& slug, const std::string& name, const BuildInfo& expected, InstallSource source = {});
   void cancel(const std::string& slug);
   bool uninstall(const std::string& slug);
 
@@ -79,9 +94,11 @@ class Installer {
   }
 
  private:
-  void runJob(std::shared_ptr<InstallJob> job, BuildInfo expected);
+  bool waitTurn(const std::shared_ptr<InstallJob>& job);
+  void runJob(std::shared_ptr<InstallJob> job, BuildInfo expected, const InstallSource& source);
   void runDemo(std::shared_ptr<InstallJob> job, BuildInfo expected);
-  void finish(const std::shared_ptr<InstallJob>& job, InstallJob::Phase p, const std::string& msg);
+  // `target`: what is now on disk. Recorded on the main thread, which hands out pointers to it.
+  void finish(const std::shared_ptr<InstallJob>& job, InstallJob::Phase p, const std::string& msg, const Installed* target = nullptr);
 
   Api& api_;
   MainQueue& main_;
@@ -89,6 +106,7 @@ class Installer {
   mutable std::mutex m_;
   std::map<std::string, Installed> installed_;
   std::map<std::string, std::shared_ptr<InstallJob>> jobs_;
+  uint64_t nextOrder_ = 1;
 };
 
 }  // namespace vos

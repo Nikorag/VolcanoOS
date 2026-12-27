@@ -122,6 +122,9 @@ class Gfx {
   // breaks the rule fails `tools/ui-lint.sh` instead of waiting to be spotted by eye.
   enum class Box { Text, Prompt, Button };
   void lintEnable(bool on) { lint_ = on; }
+  // Also police text: no two different strings on top of each other, none cut off by the screen
+  // edge. Only on settled frames, as things legitimately cross while they animate.
+  void lintStrict(bool on) { strict_ = on; }
   bool lintOn() const { return lint_; }
   int lintViolations() const { return static_cast<int>(lintSeen_.size()); }
   void lintBox(Box kind, float x, float y, float w, float h, const std::string& what);
@@ -154,6 +157,7 @@ class Gfx {
   TexEntry* stringTex(TTF_Font* f, const FontKey& fk, const std::string& s, int wrapPx, int trackPx = 0);
   void evict();
   void tris(const std::vector<SDL_Vertex>& v, const std::vector<int>& idx);
+  void texTris(SDL_Texture* t, std::vector<SDL_Vertex>& v, const std::vector<int>& idx);
 
   SDL_Window* win_ = nullptr;
   SDL_Renderer* r_ = nullptr;
@@ -168,8 +172,9 @@ class Gfx {
   std::string monoPath_, monoBoldPath_, headPath_, headBoldPath_;
 
   struct LintBox { Box kind; float x, y, w, h; std::string what; };
-  bool lint_ = false;
+  bool lint_ = false, strict_ = false;
   int lintMute_ = 0;
+  bool lintScroll_ = false;  // a clip is set: a scrolling list, whose cards may be cut by the edge
   std::vector<LintBox> lintBoxes_;
   std::set<std::string> lintSeen_;
 };

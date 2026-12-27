@@ -1,0 +1,48 @@
+{
+ "tag_name": "v1.10.1",
+ "name": "v1.10.1",
+ "assets": [
+  {
+   "name": "chiaki-ng-macos_arm64-Release.dmg",
+   "size": 186861476,
+   "digest": "sha256:cf34b0bd808177beadf42563bdca166818193f847fa6b8956bcdaafae31f7e06",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng-macos_arm64-Release.dmg"
+  },
+  {
+   "name": "chiaki-ng-win_arm64-MSYS2-installer.exe",
+   "size": 64153498,
+   "digest": "sha256:fa38899ae61ef84573ee7acd47c2491434e04782deb296b5bdeae66b60477eb2",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng-win_arm64-MSYS2-installer.exe"
+  },
+  {
+   "name": "chiaki-ng-win_arm64-MSYS2-portable-1.10.1.zip",
+   "size": 94968064,
+   "digest": "sha256:b69f753e076a59b2c13f1358a2bcb4a2e2a9d36f183a1614027f8d23ddf3779d",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng-win_arm64-MSYS2-portable-1.10.1.zip"
+  },
+  {
+   "name": "chiaki-ng-win_x64-MSYS2-installer.exe",
+   "size": 82384166,
+   "digest": "sha256:9d28078a91f544e50748e6f59ee3f0972ac3197874516ed5e4830d4b3983d349",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng-win_x64-MSYS2-installer.exe"
+  },
+  {
+   "name": "chiaki-ng-win_x64-MSYS2-portable-1.10.1.zip",
+   "size": 118676648,
+   "digest": "sha256:6ca3f5e6780608104d79345ab7755cfa77fefc33a41ae10651a874c43f54ea57",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng-win_x64-MSYS2-portable-1.10.1.zip"
+  },
+  {
+   "name": "chiaki-ng.AppImage_arm64",
+   "size": 157522440,
+   "digest": "sha256:e5d50f615f286e5ef8d6351ecc3710712a80d84bde6b7aacbe9941b87e5d9674",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng.AppImage_arm64"
+  },
+  {
+   "name": "chiaki-ng.AppImage_x86_64",
+   "size": 162654712,
+   "digest": "sha256:060a39ad0a3ab6948e7ed280e07532ecfc63a9c5fb806cdeaf2a9bf6c73741d6",
+   "browser_download_url": "https://github.com/chiaki-ng/chiaki-ng/releases/download/v1.10.1/chiaki-ng.AppImage_x86_64"
+  }
+ ]
+}

@@ -1,0 +1,289 @@
+// Unit tests for everything that can be checked without a window or a server:
+// parsers (against responses recorded from a real Zonto-Hub), the installer's
+// archive safety, and the nmcli/bluetoothctl/wpctl back ends (against tests/fake-bin).
+#include <archive.h>
+#include <archive_entry.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <set>
+#include <sstream>
+
+#include "api.hpp"
+#include "extract.hpp"
+#include "hub_data.hpp"
+#include "netctl.hpp"
+#include "prefs.hpp"
+#include "qr.hpp"
+#include "cmd.hpp"
+#include "ini.hpp"
+#include "packages.hpp"
+#include "sfx.hpp"
+#include "webhost.hpp"
+#include "sha256.hpp"
+#include "sysctl.hpp"
+
+using namespace vos;
+
+static int failures = 0, checks = 0;
+#define CHECK(c) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define EQ(a, b) do { ++checks; auto va = (a); decltype(va) vb = (b); if (!(va == vb)) { ++failures; std::ostringstream o; o << va << " != " << vb; std::printf("FAIL %s:%d  %s: %s\n", __FILE__, __LINE__, #a, o.str().c_str()); } } while (0)
+
+static std::string slurp(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return {std::istreambuf_iterator<char>(f), {}};
+}
+static std::string fixture(const std::string& n) {
+  std::string s = slurp(fs::path(VOS_TEST_DIR) / "fixtures" / n);
+  if (s.empty()) { ++failures; std::printf("FAIL missing fixture %s\n", n.c_str()); }
+  return s;
+}
+
+// ---- Hub responses ----------------------------------------------------------------
+static void hubData() {
+  using namespace hub;
+  GameDetail g = parseGame(fixture("game.json"));
+  CHECK(g.ok); EQ(g.slug, "signal-decay"); EQ(g.name, "Signal Decay"); EQ(g.chapters, 6);
+  CHECK(!g.achievements.empty()); CHECK(!g.boards.empty());
+  Scores s = parseScores(fixture("board.json"));
+  CHECK(s.ok); EQ(s.myRank, 1); EQ(s.entries.size(), 3); EQ(s.entries[1].gamertag, "kellan.v");
+  EQ(scoreText(27400, false), "27,400"); EQ(scoreText(999, false), "999"); EQ(scoreText(62345, true), "1:02.345");
+  auto rel = parseReleases(fixture("rel.json"));
+  CHECK(!rel.empty() && rel[0].latest && rel[0].version == "1.4.2" && rel[0].hasNotes);
+  auto notes = parseNotes(fixture("rel1.json"));
+  CHECK(!notes.empty() && notes[0].kind == NoteLine::Heading); 
+  for (auto& n : notes) CHECK(n.text.find("**") == std::string::npos);
+  auto srv = parseServers(fixture("servers.json"));
+  CHECK(srv.ok); EQ(srv.servers.size(), 1); EQ(srv.servers[0].maxPlayers, 16); CHECK(!srv.servers[0].full);
+  auto inv = parseInvites(fixture("invites.json"));
+  EQ(inv.size(), 2); EQ(inv[1].slug, "signal-decay"); EQ(inv[1].from, "mor.tide");
+  auto prods = parseProducts(fixture("products.json"), "https://hub.test");
+  EQ(prods.size(), 9);
+  int claimable = 0;
+  for (auto& p : prods) claimable += p.claimable();
+  CHECK(claimable >= 1);
+  auto page = parseProduct(fixture("product.json"), "https://hub.test");
+  CHECK(page.ok); EQ(page.product.salePct, 20); CHECK(std::fabs(page.product.now - 7.99) < 1e-6); CHECK(!page.product.claimable());
+  EQ(dateText("2026-10-28T20:11:00.000Z"), "28 Oct 2026"); EQ(dateText("soon"), "");
+  auto join = parseJoin(R"({"address":"10.0.0.5","port":7777})");
+  CHECK(join.ok); EQ(join.port, 7777); 
+  CHECK(!parseJoin(R"({"address":"","port":7777})").ok); CHECK(!parseJoin(R"({"address":"h","port":70000})").ok);
+  auto acc = parseAccepted(R"({"ok":true,"code":"ABC123","game":{"slug":"x","name":"X"},"launchUrl":null})");
+  CHECK(acc.ok && acc.code == "ABC123" && acc.slug == "x" && acc.launchUrl.empty());
+
+  // Whatever a proxy, an old Hub or a captive portal sends back must not throw.
+  for (const char* bad : {"", "null", "[]", "{}", "42", "<html>", "[null,1,\"x\",{}]", R"({"game":[],"entries":{},"servers":[1],"products":[{"slug":5}],"release":7,"releases":"x"})",
+                          R"({"game":{"slug":null,"achievements":[1],"minutesPlayed":"many"}})"}) {
+    parseGame(bad); parseScores(bad); parseReleases(bad); parseNotes(bad); parseServers(bad); parseJoin(bad);
+    parseInvites(bad); parseAccepted(bad); parseRequests(bad); parseProducts(bad, ""); parseProduct(bad, ""); Api::parseLibrary(bad);
+    ++checks;
+  }
+  auto lib = Api::parseLibrary(fixture("lib.json"));
+  CHECK(lib.size() >= 2); EQ(lib[0].slug, "signal-decay"); 
+}
+
+static void credentials() {
+  Credentials c{"acc", "ref", 1234567890};
+  Credentials d = Credentials::parse(c.serialize());
+  EQ(d.access, "acc"); EQ(d.refresh, "ref"); EQ(d.expiresAt, int64_t{1234567890});
+  EQ(Credentials::parse("legacytoken").access, "legacytoken");
+  CHECK(Credentials::parse("").empty());
+}
+
+static void prefsRoundTrip() {
+  Prefs p;
+  p.uiVolume = 35; p.clock24 = false; p.idleMinutes = 0; p.setPinned("a", true); p.setPinned("b", true); p.setPinned("a", true);
+  Prefs q = Prefs::parse(p.serialize());
+  EQ(q.uiVolume, 35); CHECK(!q.clock24); EQ(q.idleMinutes, 0); EQ(q.pinned.size(), 2); CHECK(q.isPinned("a"));
+  q.setPinned("a", false); CHECK(!q.isPinned("a") && q.isPinned("b"));
+  Prefs bad = Prefs::parse(R"({"uiVolume":9000,"clock24":"yes","pinned":[1,null,"ok"],"idleMinutes":-4})");
+  CHECK(bad.uiVolume >= 0 && bad.uiVolume <= 100); CHECK(bad.clock24); EQ(bad.pinned.size(), 1); CHECK(bad.idleMinutes >= 0);
+  EQ(Prefs::parse("rubbish").uiVolume, 60);
+  EQ(Prefs::parse(R"({"fullscreen":false})").fullscreen, false);  // the only key older versions wrote
+}
+
+static void hashing() {
+  EQ(Sha256::hex(Sha256::of("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EQ(Sha256::hex(Sha256::of("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  Sha256 h;
+  const std::string million(1000, 'a');
+  for (int i = 0; i < 1000; ++i) h.update(million.data(), million.size());
+  EQ(Sha256::hex(h.finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+static void qr() {
+  QrCode q = encodeQr("https://zonto.example/device?code=ABCD-EFGH");
+  CHECK(q.size >= 21 && (q.size - 17) % 4 == 0);
+  EQ(q.modules.size(), static_cast<size_t>(q.size) * q.size);
+  for (int i = 0; i < 7; ++i) CHECK(q.dark(i, 0) && q.dark(0, i) && q.dark(q.size - 1 - i, 0) && q.dark(0, q.size - 1 - i));  // finders
+  EQ(encodeQr(std::string(4000, 'x')).size, 0);
+}
+
+static void sounds() {
+  for (int i = 0; i < Sfx::kCount; ++i) {
+    auto w = Sfx::render(static_cast<Sfx::Id>(i));
+    CHECK(w.size() > 200 && w.size() < Sfx::kRate * 2u);
+    float peak = 0;
+    for (float v : w) peak = std::max(peak, std::isfinite(v) ? std::fabs(v) : 99.f);
+    CHECK(peak > 0.02f && peak <= 1.f);
+    CHECK(std::fabs(w.front()) < 0.05f && std::fabs(w.back()) < 0.05f);  // no click at either end
+  }
+}
+
+// ---- archives ------------------------------------------------------------------------
+struct Item { std::string path, data, link; bool hard = false; };
+static void makeTar(const fs::path& out, const std::vector<Item>& items) {
+  archive* a = archive_write_new();
+  archive_write_add_filter_gzip(a);
+  archive_write_set_format_pax_restricted(a);
+  archive_write_open_filename(a, out.string().c_str());
+  for (auto& i : items) {
+    archive_entry* e = archive_entry_new();
+    archive_entry_set_pathname(e, i.path.c_str());
+    archive_entry_set_perm(e, 0755);
+    if (!i.link.empty() && i.hard) { archive_entry_set_filetype(e, AE_IFREG); archive_entry_set_hardlink(e, i.link.c_str()); }
+    else if (!i.link.empty()) { archive_entry_set_filetype(e, AE_IFLNK); archive_entry_set_symlink(e, i.link.c_str()); }
+    else { archive_entry_set_filetype(e, AE_IFREG); archive_entry_set_size(e, static_cast<int64_t>(i.data.size())); }
+    archive_write_header(a, e);
+    if (i.link.empty()) archive_write_data(a, i.data.data(), i.data.size());
+    archive_entry_free(e);
+  }
+  archive_write_close(a);
+  archive_write_free(a);
+}
+
+static void archives(const fs::path& tmp) {
+  auto tryOne = [&](const std::string& name, const std::vector<Item>& items) {
+    const fs::path t = tmp / (name + ".tar.gz"), d = tmp / name / "game";
+    fs::create_directories(d);
+    makeTar(t, items);
+    return std::make_pair(extractArchive(t, d, [](uint64_t) {}, nullptr), d);
+  };
+  auto [good, dir] = tryOne("good", {{"bin/run.sh", "#!/bin/sh\n", ""}, {"data/a.txt", "hello", ""}, {"data/b.txt", "", "a.txt"}});
+  CHECK(good.ok); EQ(slurp(dir / "data/a.txt"), "hello"); EQ(slurp(dir / "data/b.txt"), "hello");
+#ifndef _WIN32
+  CHECK((fs::status(dir / "bin/run.sh").permissions() & fs::perms::owner_exec) != fs::perms::none);
+#endif
+  // Nothing may be written outside the game's folder, whatever the result says.
+  const fs::path secret = tmp / "secret.txt";
+  std::ofstream(secret) << "untouched";
+  tryOne("dotdot", {{"../../pwned.txt", "x", ""}});
+  tryOne("nested", {{"a/../../../pwned.txt", "x", ""}});
+  tryOne("absolute", {{(tmp / "pwned.txt").string(), "x", ""}});
+  tryOne("symlink", {{"out", "", "../.."}, {"out/pwned.txt", "x", ""}});
+  tryOne("abslink", {{"out", "", tmp.string()}, {"out/pwned.txt", "x", ""}});
+  tryOne("hardlink", {{"s", "", secret.string(), true}, {"s", "overwritten", ""}});
+  CHECK(!fs::exists(tmp / "pwned.txt"));
+  EQ(slurp(secret), "untouched");
+  std::ofstream(tmp / "junk.zip") << "this is not an archive";
+  CHECK(!extractArchive(tmp / "junk.zip", tmp / "good", [](uint64_t) {}, nullptr).ok);
+}
+
+// ---- system back ends ---------------------------------------------------------------------
+static void systemTools(const fs::path& tmp) {
+  auto t = splitTerse("a\\:b:c\\\\d::");
+  EQ(t.size(), 4); EQ(t[0], "a:b"); EQ(t[1], "c\\d"); EQ(t[2], "");
+  int v = 0; bool m = false;
+  CHECK(parseWpctlVolume("Volume: 0.45 [MUTED]\n", v, m)); EQ(v, 45); CHECK(m);
+  CHECK(parseWpctlVolume("Volume: 1.00\n", v, m)); EQ(v, 100); CHECK(!m);
+  CHECK(!parseWpctlVolume("Could not connect to PipeWire", v, m));
+  auto sinks = parseWpctlSinks(fixture("wpctl-status.txt"));
+  EQ(sinks.size(), 2);
+  if (sinks.size() == 2) { EQ(sinks[0].id, 50); CHECK(sinks[0].active && !sinks[1].active); EQ(sinks[1].name, "USB Headset Analog Stereo"); }
+
+#ifndef _WIN32
+  const fs::path log = tmp / "calls.log";
+  setenv("PATH", (std::string(VOS_TEST_DIR) + "/fake-bin:" + std::getenv("PATH")).c_str(), 1);
+  setenv("FAKE_LOG", log.string().c_str(), 1);
+  setenv("VOS_NETCTL", "system", 1);
+  auto called = [&](const std::string& s) { return slurp(log).find(s) != std::string::npos; };
+  auto net = createNetCtl(false);
+  NetStatus st = net->status();
+  CHECK(st.supported && st.wifiPresent && st.wifiEnabled && !st.wiredConnected); EQ(st.ssid, "Lava: Lounge");
+  EQ(st.wifiIp, "192.168.1.42"); EQ(st.knownWifi, 1);
+  auto nets = net->wifiList(false);
+  EQ(nets.size(), 3);  // duplicates merged, hidden ones dropped
+  CHECK(!nets.empty() && nets[0].ssid == "Lava: Lounge");
+  CHECK(net->wifiConnect("Neighbour", "hunter22", false).ok); CHECK(called("hunter22"));
+  CHECK(!net->wifiConnect("Neighbour", "wrong-password", false).ok);
+  net->wifiConnect("$(touch " + (tmp / "injected").string() + ")", "x; y `z`", false);
+  CHECK(!fs::exists(tmp / "injected"));
+  CHECK(net->btStatus().powered);
+  auto bt = net->btDevices();
+  bool pad = false;
+  for (auto& d : bt) pad = pad || (d.name == "Xbox Wireless Controller" && d.connected && d.battery == 70);
+  CHECK(pad);
+  CHECK(!net->btRemove("--help").ok);
+  CHECK(net->btPair("11:22:33:44:55:66").ok); CHECK(called("bluetoothctl connect 11:22:33:44:55:66"));
+  // Paired without a key being kept: undone and reported, not shown as working.
+  CHECK(!net->btPair("22:22:22:22:22:22").ok); CHECK(called("bluetoothctl remove 22:22:22:22:22:22"));
+  CHECK(!net->btConnect("22:22:22:22:22:22").ok); CHECK(!called("bluetoothctl connect 22:22:22:22:22:22"));
+  auto sys = createSysCtl(false);
+  AudioState a = sys->audio();
+  CHECK(a.supported && a.muted); EQ(a.volume, 45); EQ(a.sinks.size(), 2);
+  CHECK(sys->setVolume(70).ok); CHECK(called("wpctl set-volume @DEFAULT_AUDIO_SINK@ 70%"));
+  sys->setVolume(500); CHECK(!called("500%"));
+  CHECK(!sys->setSink(999).ok);
+  EQ(sys->timezone(), "Europe/London"); EQ(sys->timezones().size(), 3);
+  CHECK(sys->setTimezone("Europe/Paris").ok); CHECK(called("set-timezone Europe/Paris"));
+#endif
+}
+
+// ---- installable apps -------------------------------------------------------------------------
+static void installableApps(const fs::path& tmp) {
+  using namespace packages;
+  CHECK(compareVersions("1.10.0", "1.9.9") > 0); CHECK(compareVersions("1.8", "1.8.0") == 0); CHECK(compareVersions("1.8.0", "1.8.1") < 0);
+  CHECK(compareVersions("latest", "0.0.1") < 0);
+  EQ(newestTag({"latest", "1.9.0", "1.10.1", "1.10", "2.0.0-rc1", "sha-abc"}), "1.10.1"); EQ(newestTag({"latest"}), "");
+  EQ(sha256Digest("sha256:" + std::string(64, 'a')), std::string(64, 'a')); EQ(sha256Digest("sha256:abc"), ""); EQ(sha256Digest("md5:" + std::string(64, 'a')), "");
+
+  const std::string rel = fixture("github-release.json");
+  auto r = parseGithubRelease(rel, "chiaki-ng.AppImage_arm64");
+  CHECK(r.ok); EQ(r.value.info.version, "1.10.1"); EQ(r.value.info.sizeBytes, 157522440); EQ(r.value.info.sha256.substr(0, 8), "e5d50f61");
+  CHECK(r.value.url.rfind("https://github.com/", 0) == 0);
+  CHECK(!parseGithubRelease(rel, "chiaki-ng.AppImage").ok);  // whole name only
+  CHECK(!parseGithubRelease("<html>", "x").ok); CHECK(!parseGithubRelease("[]", "x").ok); CHECK(!parseGithubRelease("{\"tag_name\":7}", "x").ok);
+  CHECK(!parseGithubRelease(R"({"tag_name":"v1","assets":[{"name":"x","size":5,"browser_download_url":"https://e/x"}]})", "x").ok);  // no checksum
+
+  EQ(layerForStep(fixture("image-config.json"), "COPY /app/dist-web"), 9);
+  EQ(layerForStep("{}", "COPY"), -1); EQ(layerForStep("nonsense", "COPY"), -1);
+
+  const std::string ini = "[General]\nrender_backend=x\n\n[settings]\nfoo=1\nrender_backend=vulkan\n\n[registered_hosts]\n1\\name=a=b\nsize=2\n";
+  EQ(iniGet(ini, "settings", "render_backend"), "vulkan"); EQ(iniGet(ini, "registered_hosts", "size"), "2"); EQ(iniGet(ini, "nope", "size"), "");
+  const std::string set = iniSet(ini, "settings", "render_backend", "opengl");
+  EQ(iniGet(set, "settings", "render_backend"), "opengl"); EQ(iniGet(set, "General", "render_backend"), "x"); EQ(iniGet(set, "registered_hosts", "1\\name"), "a=b");
+  EQ(iniSet(set, "settings", "render_backend", "vulkan"), ini);
+  CHECK(iniHas(iniSet("", "settings", "a", "b"), "settings", "a")); CHECK(!iniHas(ini, "settings", "size"));
+
+  const fs::path root = tmp / "site";
+  fs::create_directories(root / "assets"); fs::create_directories(tmp / "site-private");
+  for (auto& f : {root / "index.html", root / "assets" / "a b.js", tmp / "secret.txt", tmp / "site-private" / "x"}) std::ofstream(f) << "<head></head>";
+  auto ok = [&](const char* t) { return !WebHost::resolve(root, t).empty(); };
+  CHECK(ok("/")); CHECK(ok("/index.html?x=1")); CHECK(ok("/assets/a%20b.js"));
+  for (const char* bad : {"/../secret.txt", "/%2e%2e/secret.txt", "/assets/../../secret.txt", "/..%2fsecret.txt", "/../site-private/x", "//etc/passwd", "/%00", "/%zz", "/%2", "..", "/assets/..%5c..%5csecret.txt"})
+    if (ok(bad)) { ++failures; std::printf("FAIL %s escapes the app's folder\n", bad); }
+#ifndef _WIN32
+  std::error_code ec;
+  fs::create_symlink(tmp / "secret.txt", root / "link.txt", ec);
+  CHECK(!ok("/link.txt"));
+  const CmdResult c = runCmd({"cat"}, 5, "it's \"$HOME\" & caf\u00e9");  // typed text goes in untouched
+  EQ(c.code, 0); CHECK(c.out.find("it's \"$HOME\" & caf\u00e9") != std::string::npos);
+  EQ(runCmd({"true"}, 5, std::string(300000, 'x')).code, 0);  // nobody reads it: no crash, no hang
+#endif
+  const std::string page = WebHost::withBridge("<html><head><title>x</title></head><body></body></html>");
+  CHECK(page.find("/__volcano/bridge.js") != std::string::npos); CHECK(page.find("bridge.js") > page.find("<body>") && page.find("bridge.js") < page.find("</body>"));
+  CHECK(WebHost::withBridge("<p>no head").find("bridge.js") != std::string::npos);
+  EQ(std::string(WebHost::contentType("a/b.js")), "text/javascript; charset=utf-8");
+}
+
+int main() {
+  const fs::path tmp = fs::temp_directory_path() / ("vos-tests-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(std::rand()));
+  fs::create_directories(tmp);
+  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp);
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  std::printf("%d checks, %d failed\n", checks, failures);
+  return failures ? 1 : 0;
+}

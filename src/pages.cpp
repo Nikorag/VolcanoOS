@@ -56,16 +56,14 @@ std::string fmtDate(const std::string& iso) {
   return std::to_string(std::atoi(iso.substr(8, 2).c_str())) + " " + months[m - 1] + " " + iso.substr(0, 4);
 }
 
-// First row to draw so that `sel` stays inside `avail`.
-int windowStart(const std::vector<float>& h, int sel, float avail) {
-  int start = 0;
-  for (;; ++start) {
-    float sum = 0;
-    for (int i = start; i <= sel && i < static_cast<int>(h.size()); ++i) sum += h[i];
-    if (sum <= avail || start >= sel) break;
-  }
-  return start;
-}
+struct SettingInfo { const char *key, *label, *sub; };
+constexpr SettingInfo kSettingInfo[] = {
+    {"showActivity", "Show my activity", "Friends can see what you've been playing"},
+    {"allowFriendRequests", "Allow friend requests", "Other players can send you friend requests"},
+    {"chatNonFriends", "Messages from non-friends", "Anyone can message you, not just friends"},
+    {"cloudSaves", "Cloud saves", "Back up game saves to your account"},
+    {"patchEmails", "Patch note emails", "Email me when a game I own updates"},
+    {"betaChannel", "Try beta builds", "Get early versions of games that offer them"}};
 
 void panel(Gfx& g, float x, float y, float w, float h, bool focus) {
   g.rrect(x, y, w, h, 10, Color(14, 11, 10, 215));
@@ -108,7 +106,7 @@ void Pages::fetch(const std::string& path, std::function<void(const std::string&
 
 void Pages::reset() {
   achLoaded_ = socLoaded_ = proLoaded_ = false;
-  groups_.clear(); friends_.clear(); reqs_.clear(); acts_.clear(); devices_.clear(); playtime_.clear();
+  groups_.clear(); friends_.clear(); reqs_.clear(); acts_.clear(); devices_.clear(); playtime_.clear(); blocked_.clear();
   chat_.clear(); chatFor_ = 0;
   lastLoad_[0] = lastLoad_[1] = lastLoad_[2] = 0;
 }
@@ -179,7 +177,7 @@ void Pages::loadSocial() {
         friends_.clear(); reqs_.clear(); acts_.clear();
         json f = json::parse(b.f.value, nullptr, false);
         if (f.is_array())
-          for (auto& e : f) friends_.push_back({static_cast<int64_t>(jnum(e, "id")), jstr(e, "gamertag"), jstr(e, "status"), jbool(e, "online", false)});
+          for (auto& e : f) friends_.push_back({static_cast<int64_t>(jnum(e, "id")), jstr(e, "gamertag"), jstr(e, "status"), jbool(e, "online", false), jstr(e, "avatarUrl")});
         if (b.r.ok) {
           json r = json::parse(b.r.value, nullptr, false);
           if (r.is_array()) for (auto& e : r) reqs_.push_back({static_cast<int64_t>(jnum(e, "id")), jstr(e, "gamertag")});
@@ -210,11 +208,12 @@ void Pages::loadChat(int64_t id) {
 
 void Pages::loadProfile() {
   proLoading_ = true;
-  struct Bundle { Result<std::string> p, d, s; };
+  struct Bundle { Result<std::string> p, d, s, k; };
   pool_.run<Bundle>(
       main_,
       [this] {
-        return Bundle{api_.request("GET", "/api/profile"), api_.request("GET", "/api/devices"), api_.request("GET", "/api/settings")};
+        return Bundle{api_.request("GET", "/api/profile"), api_.request("GET", "/api/devices"), api_.request("GET", "/api/settings"),
+                      api_.request("GET", "/api/blocks")};
       },
       [this](Bundle b) {
         proLoading_ = false;
@@ -255,9 +254,17 @@ void Pages::loadProfile() {
         if (b.s.ok) {
           json s = json::parse(b.s.value, nullptr, false);
           if (s.is_object()) {
-            const char* keys[5] = {"showActivity", "allowFriendRequests", "chatNonFriends", "cloudSaves", "patchEmails"};
-            for (int i = 0; i < 5; ++i) settings_[i] = jbool(s, keys[i], settings_[i]);
+            for (int i = 0; i < kSettings; ++i) settings_[i] = jbool(s, kSettingInfo[i].key, settings_[i]);
           }
+        }
+        blocked_.clear();
+        if (b.k.ok) {
+          json k = json::parse(b.k.value, nullptr, false);
+          if (k.is_array())
+            for (auto& e : k) {
+              const int64_t id = static_cast<int64_t>(jnum(e, e.contains("userId") ? "userId" : "id"));
+              if (id) blocked_.push_back({id, jstr(e, "gamertag")});
+            }
         }
         proLoaded_ = true;
         rebuildProfileRows();
@@ -281,12 +288,17 @@ void Pages::rebuildSocialRows() {
 
 void Pages::rebuildProfileRows() {
   prows_.clear();
+  prows_.push_back({ProfileRow::Tag, 0});
   prows_.push_back({ProfileRow::Bio, 0});
   prows_.push_back({ProfileRow::Header, 0});
-  for (int i = 0; i < 5; ++i) prows_.push_back({ProfileRow::Setting, i});
+  for (int i = 0; i < kSettings; ++i) prows_.push_back({ProfileRow::Setting, i});
   if (!devices_.empty()) {
     prows_.push_back({ProfileRow::Header, 1});
     for (size_t i = 0; i < devices_.size(); ++i) prows_.push_back({ProfileRow::Device, static_cast<int>(i)});
+  }
+  if (!blocked_.empty()) {
+    prows_.push_back({ProfileRow::Header, 2});
+    for (size_t i = 0; i < blocked_.size(); ++i) prows_.push_back({ProfileRow::Blocked, static_cast<int>(i)});
   }
   pSel_ = std::min(pSel_, static_cast<int>(prows_.size()) - 1);
   if (prows_[pSel_].kind == ProfileRow::Header) pSel_ = 0;
@@ -302,7 +314,7 @@ void Pages::loadDemo() {
       {"CYCIC CITIZEN", 2, 18, {{"First Lane", "Build your first bike lane.", "2026-10-20T10:00:00Z", 88.0}, {"Smug Commuter", "Reach 1,000 daily cyclists.", "", 9.9}}},
       {"PINE", 1, 6, {{"Into The Woods", "Take your first step.", "2026-10-01T22:50:00Z", 97.0}}},
   };
-  friends_ = {{1, "Marlowe", "Playing Peggy!", true}, {2, "ash_wednesday", "Online", true}, {3, "Quill", "Last seen 3h ago", false}, {4, "dr.dumpling", "Last seen 2d ago", false}};
+  friends_ = {{1, "Marlowe", "Playing Peggy!", true, ""}, {2, "ash_wednesday", "Online", true, ""}, {3, "Quill", "Last seen 3h ago", false, ""}, {4, "dr.dumpling", "Last seen 2d ago", false, ""}};
   reqs_ = {{10, "TheBigCheese"}};
   acts_ = {{"Marlowe", "unlocked Hedgehog Hustle in Peggy!", "2026-10-28T20:11:00Z"}, {"Quill", "reached level 9", "2026-10-28T14:00:00Z"}, {"ash_wednesday", "started playing Fruit Heist", "2026-10-27T22:05:00Z"}};
   chatFor_ = 1;
@@ -312,6 +324,7 @@ void Pages::loadDemo() {
   level_ = 14; xp_ = 2600; titles_ = 8; hours_ = 43.5; achCount_ = 26; friendCount_ = 4;
   playtime_ = {{"Carve The Fate", 1830}, {"Peggy!", 640}, {"Hungry Birds", 210}, {"Cycic Citizen", 95}, {"Pine", 45}};
   devices_ = {{1, "Nikorag-MBP", "darwin/aarch64", "2026-10-29T12:00:00Z", {"Carve The Fate", "Peggy!", "Pine"}}, {2, "Living room PC", "windows/x86_64", "2026-10-12T09:00:00Z", {"Peggy!"}}};
+  blocked_ = {{77, "xX_griefer_Xx"}};
   rebuildProfileRows();
 }
 
@@ -366,50 +379,104 @@ bool Pages::handleSocial(Action a) {
     return false;
   }
   if (srows_.empty()) return false;
-  const SocialRow& row = srows_[sSel_];
-  if (row.kind == SocialRow::Add && a == Action::Accept) {
-    h_.text("ADD A FRIEND", "", 24, [this](const std::string& tag) {
-      if (tag.empty()) return;
-      if (demo_) return h_.toast("REQUEST SENT TO " + upper(tag), theme::ok);
-      pool_.run<Result<std::string>>(
-          main_, [this, tag] { return api_.request("POST", "/api/friends", json{{"gamertag", tag}}.dump()); },
-          [this, tag](Result<std::string> r) {
-            if (r.ok) h_.toast("REQUEST SENT TO " + upper(tag), theme::ok);
-            else h_.toast(upper(r.error), theme::err);
-          });
-    });
-  } else if (row.kind == SocialRow::Request && (a == Action::Accept || a == Action::X)) {
-    Req rq = reqs_[row.idx];
-    bool accept = a == Action::Accept;
-    if (demo_) {
-      reqs_.erase(reqs_.begin() + row.idx);
-      rebuildSocialRows();
-      return false;
-    }
-    pool_.run<Result<std::string>>(
-        main_, [this, rq, accept] { return api_.request(accept ? "POST" : "DELETE", "/api/friends/requests/" + std::to_string(rq.id)); },
-        [this, rq, accept](Result<std::string> r) {
-          if (!r.ok) return h_.toast(upper(r.error), theme::err);
-          h_.toast(accept ? "YOU AND " + upper(rq.gamertag) + " ARE NOW FRIENDS" : "REQUEST DECLINED", accept ? theme::ok : theme::dim);
-          loadSocial();
-        });
-  } else if (row.kind == SocialRow::Friend && a == Action::Accept) {
-    Friend f = friends_[row.idx];
-    h_.text("MESSAGE " + upper(f.gamertag), "", 280, [this, f](const std::string& body) {
-      if (body.empty()) return;
-      if (demo_) {
-        chat_.push_back({true, body});
-        return;
-      }
-      pool_.run<Result<std::string>>(
-          main_, [this, f, body] { return api_.request("POST", "/api/messages/" + std::to_string(f.id), json{{"body", body}}.dump()); },
-          [this, f](Result<std::string> r) {
-            if (!r.ok) return h_.toast(upper(r.error), theme::err);
-            loadChat(f.id);
-          });
-    });
-  }
+  const SocialRow row = srows_[sSel_];
+  if (row.kind == SocialRow::Add && a == Action::Accept) addFriend();
+  else if (row.kind == SocialRow::Request && a == Action::Accept) {
+    const Req rq = reqs_[row.idx];
+    h_.menu(rq.gamertag + " wants to be friends", {{"Accept", ""}, {"Decline", "", true, true}}, [this, rq](int i) { answerRequest(rq, i == 0); });
+  } else if (row.kind == SocialRow::Friend && a == Action::Accept) friendMenu(friends_[row.idx]);
+  else if (row.kind == SocialRow::Friend && a == Action::X) messageFriend(friends_[row.idx]);
   return false;
+}
+
+void Pages::send(const char* method, const std::string& path, const std::string& body, std::function<void()> done) {
+  pool_.run<Result<std::string>>(
+      main_, [this, method, path, body] { return api_.request(method, path, body); },
+      [this, done = std::move(done)](Result<std::string> r) {
+        if (r.ok) return done();
+        if (r.unauthorized()) return h_.unauthorized();
+        h_.toast(upper(r.error), theme::err);
+      });
+}
+
+void Pages::addFriend() {
+  h_.text("Add a friend by gamertag", "", 24, [this](const std::string& typed) {
+    const std::string tag = trim(typed);
+    if (tag.empty()) return;
+    auto sent = [this, tag] { h_.toast("REQUEST SENT TO " + upper(tag), theme::ok); };
+    if (demo_) return sent();
+    send("POST", "/api/friends", json{{"gamertag", tag}}.dump(), sent);
+  });
+}
+
+void Pages::answerRequest(const Req& rq, bool accept) {
+  auto drop = [this, id = rq.id] {
+    reqs_.erase(std::remove_if(reqs_.begin(), reqs_.end(), [&](const Req& r) { return r.id == id; }), reqs_.end());
+    rebuildSocialRows();
+  };
+  if (demo_) return drop();
+  send(accept ? "POST" : "DELETE", "/api/friends/requests/" + std::to_string(rq.id), "", [this, drop, rq, accept] {
+    drop();
+    h_.toast(accept ? "YOU AND " + upper(rq.gamertag) + " ARE NOW FRIENDS" : "REQUEST DECLINED", accept ? theme::ok : theme::dim);
+    loadSocial();
+  });
+}
+
+void Pages::messageFriend(const Friend& f) {
+  h_.text("Message " + f.gamertag, "", 280, [this, f](const std::string& typed) {
+    const std::string body = trim(typed);
+    if (body.empty()) return;
+    if (demo_) return chat_.push_back({true, body});
+    send("POST", "/api/messages/" + std::to_string(f.id), json{{"body", body}}.dump(), [this, f] { loadChat(f.id); });
+  });
+}
+
+void Pages::friendMenu(const Friend& f) {
+  h_.menu(f.gamertag, {{"Send a message", ""}, {"Games you both own", ""}, {"Report", "Tell the Zonto team about this player", true, true},
+                       {"Block", "Removes them as a friend and stops messages", true, true}},
+          [this, f](int i) {
+            if (i == 0) return messageFriend(f);
+            if (i == 1) return sharedGames(f);
+            if (i == 2) return reportPlayer(f);
+            h_.confirm("BLOCK " + upper(f.gamertag) + "?", "They stop being your friend and can't message or invite you. You can unblock them from your profile.", "BLOCK", [this, f] {
+              auto done = [this, f] {
+                friends_.erase(std::remove_if(friends_.begin(), friends_.end(), [&](const Friend& x) { return x.id == f.id; }), friends_.end());
+                rebuildSocialRows();
+                h_.toast("BLOCKED " + upper(f.gamertag), theme::dim);
+                lastLoad_[static_cast<int>(PageTab::Profile)] = 0;  // the block list there is stale
+              };
+              if (demo_) return done();
+              send("POST", "/api/blocks", json{{"userId", f.id}}.dump(), done);
+            });
+          });
+}
+
+void Pages::sharedGames(const Friend& f) {
+  auto show = [this, f](const std::vector<std::pair<std::string, std::string>>& g) {
+    if (g.empty()) return h_.toast("YOU DON'T OWN ANY OF THE SAME GAMES YET", theme::dim);
+    std::vector<ui::MenuChoice> m;
+    for (auto& x : g) m.push_back({x.second, ""});
+    h_.menu("You and " + f.gamertag + " both own", m, [this, g](int i) { h_.openGame(g[static_cast<size_t>(i)].first); });
+  };
+  if (demo_) return show({{"carve-the-fate", "Carve The Fate"}, {"peggy", "Peggy!"}});
+  fetch("/api/friends/" + std::to_string(f.id) + "/shared", [show](const std::string& b) {
+    std::vector<std::pair<std::string, std::string>> g;
+    json j = json::parse(b, nullptr, false);
+    if (j.is_array())
+      for (auto& e : j)
+        if (e.is_object() && !jstr(e, "slug").empty()) g.emplace_back(jstr(e, "slug"), jstr(e, "name"));
+    show(g);
+  });
+}
+
+void Pages::reportPlayer(const Friend& f) {
+  h_.text("What's wrong with " + f.gamertag + "?", "", 400, [this, f](const std::string& typed) {
+    const std::string why = trim(typed);
+    if (why.empty()) return;
+    auto done = [this] { h_.toast("THANKS. THE ZONTO TEAM WILL TAKE A LOOK.", theme::ok); };
+    if (demo_) return done();
+    send("POST", "/api/reports", json{{"userId", f.id}, {"reason", why}}.dump(), done);
+  });
 }
 
 bool Pages::handleProfile(Action a) {
@@ -427,64 +494,79 @@ bool Pages::handleProfile(Action a) {
   }
   if (prows_.empty()) return false;
   const ProfileRow row = prows_[pSel_];
-  if (row.kind == ProfileRow::Bio && a == Action::Accept) {
-    h_.text("EDIT YOUR BIO", bio_, 280, [this](const std::string& bio) {
-      std::string old = bio_;
-      bio_ = bio;
-      if (demo_) return;
+  if (a != Action::Accept && !(a == Action::X && row.kind == ProfileRow::Device)) return false;
+  switch (row.kind) {
+    case ProfileRow::Tag: editTag(); break;
+    case ProfileRow::Bio: editBio(); break;
+    case ProfileRow::Setting: {
+      const int i = row.idx;
+      const bool nv = !settings_[i];
+      settings_[i] = nv;  // optimistic
+      h_.tick();
+      if (demo_) break;
       pool_.run<Result<std::string>>(
-          main_, [this, bio] { return api_.request("PATCH", "/api/profile", json{{"bio", bio}}.dump()); },
-          [this, old](Result<std::string> r) {
+          main_, [this, i, nv] { return api_.request("PATCH", "/api/settings", json{{kSettingInfo[i].key, nv}}.dump()); },
+          [this, i, nv](Result<std::string> r) {
             if (!r.ok) {
-              bio_ = old;
+              settings_[i] = !nv;
               h_.toast(upper(r.error), theme::err);
             }
           });
-    });
-  } else if (row.kind == ProfileRow::Setting && a == Action::Accept) {
-    static const char* keys[5] = {"showActivity", "allowFriendRequests", "chatNonFriends", "cloudSaves", "patchEmails"};
-    int i = row.idx;
-    bool nv = !settings_[i];
-    settings_[i] = nv;  // optimistic
-    h_.tick();
-    if (demo_) return false;
-    pool_.run<Result<std::string>>(
-        main_, [this, i, nv] { return api_.request("PATCH", "/api/settings", json{{keys[i], nv}}.dump()); },
-        [this, i, nv](Result<std::string> r) {
-          if (!r.ok) {
-            settings_[i] = !nv;
-            h_.toast(upper(r.error), theme::err);
-          }
-        });
-  } else if (row.kind == ProfileRow::Device && a == Action::X) {
-    Device d = devices_[row.idx];
-    h_.confirm("FORGET " + upper(d.name) + "?", "Removes this device and its install records from your account. It reappears if its launcher is still in use.", "FORGET DEVICE",
-               [this, d] {
-                 if (demo_) {
-                   devices_.erase(std::remove_if(devices_.begin(), devices_.end(), [&](const Device& x) { return x.id == d.id; }), devices_.end());
-                   rebuildProfileRows();
-                   return;
-                 }
-                 pool_.run<Result<std::string>>(
-                     main_, [this, d] { return api_.request("DELETE", "/api/devices/" + std::to_string(d.id)); },
-                     [this, d](Result<std::string> r) {
-                       if (!r.ok) return h_.toast(upper(r.error), theme::err);
-                       h_.toast("FORGOT " + upper(d.name), theme::dim);
-                       loadProfile();
-                     });
-               });
+      break;
+    }
+    case ProfileRow::Device: forgetDevice(devices_[row.idx]); break;
+    case ProfileRow::Blocked: {
+      const Blocked k = blocked_[row.idx];
+      h_.menu(k.gamertag, {{"Unblock", "They can message you and send friend requests again"}}, [this, k](int) {
+        auto done = [this, k] {
+          blocked_.erase(std::remove_if(blocked_.begin(), blocked_.end(), [&](const Blocked& x) { return x.id == k.id; }), blocked_.end());
+          rebuildProfileRows();
+          h_.toast("UNBLOCKED " + upper(k.gamertag), theme::dim);
+        };
+        if (demo_) return done();
+        send("DELETE", "/api/blocks/" + std::to_string(k.id), "", done);
+      });
+      break;
+    }
+    default: break;
   }
   return false;
 }
 
-// ---- drawing -------------------------------------------------------------------------
-
-void Pages::hints(PadStyle st, const std::vector<std::pair<Action, std::string>>& items) {
-  float x = kMargin, y = 1026;
-  for (auto& [a, l] : items) x += ui::prompt(g_, st, a, l, x, y, 22) + 44;
-  float w = ui::promptWidth(g_, st, Action::Back, "BACK", 22);
-  ui::prompt(g_, st, Action::Back, "BACK", g_.W() - kMargin - w, y, 22);
+void Pages::editTag() {
+  h_.text("Change your gamertag", gamertag_, 24, [this](const std::string& typed) {
+    const std::string tag = trim(typed);
+    if (tag.empty() || tag == gamertag_) return;
+    auto done = [this, tag] {
+      gamertag_ = tag;
+      h_.renamed(tag);
+      h_.toast("YOU ARE NOW " + upper(tag), theme::ok);
+    };
+    if (demo_) return done();
+    send("PATCH", "/api/profile", json{{"gamertag", tag}}.dump(), done);
+  });
 }
+
+void Pages::editBio() {
+  h_.text("Edit your bio", bio_, 280, [this](const std::string& bio) {
+    if (demo_) return void(bio_ = bio);
+    send("PATCH", "/api/profile", json{{"bio", bio}}.dump(), [this, bio] { bio_ = bio; });
+  });
+}
+
+void Pages::forgetDevice(const Device& d) {
+  h_.confirm("FORGET " + upper(d.name) + "?", "Removes this device and its install records from your account. It reappears if its launcher is still in use.", "FORGET DEVICE", [this, d] {
+    auto done = [this, d] {
+      devices_.erase(std::remove_if(devices_.begin(), devices_.end(), [&](const Device& x) { return x.id == d.id; }), devices_.end());
+      rebuildProfileRows();
+      h_.toast("FORGOT " + upper(d.name), theme::dim);
+    };
+    if (demo_) return done();
+    send("DELETE", "/api/devices/" + std::to_string(d.id), "", done);
+  });
+}
+
+// ---- drawing -------------------------------------------------------------------------
 
 void Pages::drawEmpty(const std::string& title, const std::string& sub, bool loading, double now) {
   float cx = g_.W() / 2, cy = 480;
@@ -633,7 +715,6 @@ void Pages::drawSocial(double now, PadStyle st) {
   const float W = g_.W();
   if (!socLoaded_) {
     drawEmpty(socLoading_ ? "LOADING SOCIAL" : "NOTHING TO SHOW", "", socLoading_, now);
-    hints(st, {});
     return;
   }
   float top = kTop + 8, bottom = kBottom, lw = 560, rx = kMargin + lw + 36, rw = W - kMargin - rx;
@@ -643,7 +724,7 @@ void Pages::drawSocial(double now, PadStyle st) {
   // Left list with variable-height rows.
   std::vector<float> hs;
   for (auto& r : srows_) hs.push_back(r.kind == SocialRow::Header ? 46.f : 78.f);
-  int first = windowStart(hs, sSel_, bottom - top - 24);
+  int first = ui::windowStart(hs, sSel_, bottom - top - 24);
   float y = top + 12;
   for (int i = first; i < static_cast<int>(srows_.size()); ++i) {
     if (y + hs[i] > bottom - 8) break;
@@ -661,12 +742,8 @@ void Pages::drawSocial(double now, PadStyle st) {
       } else {
         const std::string& tag = r.kind == SocialRow::Request ? reqs_[r.idx].gamertag : friends_[r.idx].gamertag;
         bool online = r.kind == SocialRow::Friend && friends_[r.idx].online;
-        g_.circle(kMargin + 62, y + 36, 22, theme::panelHi);
-        g_.ring(kMargin + 62, y + 36, 22, 2, online ? theme::ok : theme::line);
-        TextStyle in = head(22, online ? theme::ok : theme::dim, 0);
-        in.align = Align::Center;
-        std::string ini(1, static_cast<char>(std::toupper(static_cast<unsigned char>(tag.empty() ? '?' : tag[0]))));
-        g_.text(ini, kMargin + 62, y + 36 - g_.measure(ini, in).y / 2, in);
+        const ArtImage* av = r.kind == SocialRow::Friend ? art_.get(friends_[r.idx].avatar, 96) : nullptr;
+        ui::avatar(g_, kMargin + 62, y + 36, 25, tag, online ? theme::ok : theme::faint, av ? av->tex : nullptr, av ? av->w : 0, av ? av->h : 0);
         g_.text(g_.ellipsize(upper(tag), head(22, theme::text, 2), lw - 190), kMargin + 104, y + 14, head(22, on ? theme::text : theme::dim, 2));
         std::string sub = r.kind == SocialRow::Request ? "WANTS TO BE FRIENDS" : upper(friends_[r.idx].status);
         g_.text(g_.ellipsize(sub, mono(13, theme::faint, 1.5f), lw - 190), kMargin + 104, y + 46, mono(13, online ? theme::ok : theme::faint, 1.5f));
@@ -690,15 +767,12 @@ void Pages::drawSocial(double now, PadStyle st) {
       g_.text(fmtDate(acts_[i].createdAt), rx + 76, ay + 36, mono(12, theme::faint, 2));
       ay += 78;
     }
-    hints(st, {{Action::Accept, "ADD FRIEND"}, {Action::Y, "REFRESH"}});
   } else if (sel.kind == SocialRow::Request) {
     const Req& rq = reqs_[sel.idx];
     TextStyle t = head(54, theme::text, 3);
     g_.text(g_.ellipsize(upper(rq.gamertag), t, rw - 80), rx + 40, top + 60, t);
     g_.text("WANTS TO BE FRIENDS WITH YOU", rx + 40, top + 140, mono(16, theme::magma, 4));
-    ui::prompt(g_, st, Action::Accept, "ACCEPT", rx + 40, top + 220, 28);
-    ui::prompt(g_, st, Action::X, "DECLINE", rx + 40, top + 280, 28);
-    hints(st, {{Action::Accept, "ACCEPT"}, {Action::X, "DECLINE"}});
+    g_.text("Select to accept or decline.", rx + 40, top + 190, head(22, theme::dim, 0, false));
   } else if (sel.kind == SocialRow::Friend) {
     const Friend& f = friends_[sel.idx];
     if (chatFor_ != f.id) {
@@ -739,7 +813,6 @@ void Pages::drawSocial(double now, PadStyle st) {
       g_.text(chat_[i].body, bx + 18, my + 15, c);
       my += h + 10;
     }
-    hints(st, {{Action::Accept, "MESSAGE"}, {Action::Y, "REFRESH"}});
   }
 }
 
@@ -747,7 +820,6 @@ void Pages::drawProfile(double now, PadStyle st) {
   const float W = g_.W();
   if (!proLoaded_) {
     drawEmpty(proLoading_ ? "LOADING PROFILE" : "NOTHING TO SHOW", "", proLoading_, now);
-    hints(st, {});
     return;
   }
   float top = kTop + 8, bottom = kBottom, lw = 620, rx = kMargin + lw + 36, rw = W - kMargin - rx;
@@ -800,28 +872,27 @@ void Pages::drawProfile(double now, PadStyle st) {
   }
 
   // Right: bio / settings / devices as one navigable list.
-  static const char* sl[5] = {"SHOW MY ACTIVITY", "ALLOW FRIEND REQUESTS", "MESSAGES FROM NON-FRIENDS", "CLOUD SAVES", "PATCH NOTE EMAILS"};
-  static const char* sd[5] = {"Friends can see what you've been playing", "Other players can send you friend requests",
-                              "Anyone can message you, not just friends", "Back up game saves to your account",
-                              "Email me when a game I own updates"};
   std::vector<float> hs;
-  for (auto& r : prows_) hs.push_back(r.kind == ProfileRow::Header ? 50.f : r.kind == ProfileRow::Bio ? 84.f : 80.f);
-  int first = windowStart(hs, pSel_, bottom - top - 24);
+  for (auto& r : prows_) hs.push_back(r.kind == ProfileRow::Header ? 50.f : 80.f);
+  int first = ui::windowStart(hs, pSel_, bottom - top - 24);
   float y = top + 12;
   for (int i = first; i < static_cast<int>(prows_.size()); ++i) {
     if (y + hs[i] > bottom - 8) break;
     const ProfileRow& r = prows_[i];
     bool on = i == pSel_;
     if (r.kind == ProfileRow::Header) {
-      g_.text(r.idx == 0 ? "PRIVACY & SETTINGS" : "YOUR DEVICES", rx + 40, y + 22, mono(13, theme::faint, 4));
+      g_.text(r.idx == 0 ? "Privacy and settings" : r.idx == 1 ? "Your devices" : "Blocked players", rx + 40, y + 22, mono(13, theme::faint, 4));
     } else {
       rowBg(g_, rx + 10, y, rw - 20, hs[i] - 6, on, true);
-      if (r.kind == ProfileRow::Bio) {
-        g_.text("EDIT BIO", rx + 40, y + 14, head(22, on ? theme::text : theme::dim, 3));
-        g_.text(g_.ellipsize(bio_.empty() ? "Tell people about yourself" : bio_, mono(14, theme::faint, 1), rw - 100), rx + 40, y + 46, mono(14, theme::faint, 1));
+      if (r.kind == ProfileRow::Tag || r.kind == ProfileRow::Bio || r.kind == ProfileRow::Blocked) {
+        const bool tag = r.kind == ProfileRow::Tag, bio = r.kind == ProfileRow::Bio;
+        const std::string l = tag ? "Change gamertag" : bio ? "Edit bio" : blocked_[r.idx].gamertag;
+        const std::string sub = tag ? gamertag_ : bio ? (bio_.empty() ? "Tell people about yourself" : bio_) : "Select to unblock";
+        g_.text(l, rx + 40, y + 12, head(21, on ? theme::text : theme::dim, 1));
+        g_.text(g_.ellipsize(sub, mono(15, theme::faint, 1), rw - 100), rx + 40, y + 44, mono(15, theme::faint, 1));
       } else if (r.kind == ProfileRow::Setting) {
-        g_.text(sl[r.idx], rx + 40, y + 12, head(21, on ? theme::text : theme::dim, 3));
-        g_.text(sd[r.idx], rx + 40, y + 44, mono(13, theme::faint, 1));
+        g_.text(kSettingInfo[r.idx].label, rx + 40, y + 12, head(21, on ? theme::text : theme::dim, 1));
+        g_.text(kSettingInfo[r.idx].sub, rx + 40, y + 44, mono(15, theme::faint, 1));
         toggle(g_, rx + rw - 40 - 64, y + 20, settings_[r.idx]);
       } else {
         const Device& d = devices_[r.idx];
@@ -829,18 +900,16 @@ void Pages::drawProfile(double now, PadStyle st) {
         std::string sub = upper(d.platform) + "  ·  " + std::to_string(d.installs.size()) + (d.installs.size() == 1 ? " INSTALL" : " INSTALLS");
         if (!d.lastSeen.empty()) sub += "  ·  SEEN " + fmtDate(d.lastSeen);
         g_.text(g_.ellipsize(sub, mono(13, theme::faint, 1.5f), rw - 100), rx + 40, y + 46, mono(13, theme::faint, 1.5f));
-        if (on) ui::prompt(g_, st, Action::X, "FORGET", rx + rw - 40 - ui::promptWidth(g_, st, Action::X, "FORGET", 20), y + 14, 20);
+        if (on) {
+          TextStyle ft = head(18, theme::err, 0);
+          ft.align = Align::Right;
+          g_.text("Forget", rx + rw - 40, y + 14, ft);
+        }
       }
     }
     y += hs[i];
   }
-  const ProfileRow& sel = prows_[pSel_];
-  std::vector<std::pair<Action, std::string>> h;
-  if (sel.kind == ProfileRow::Bio) h.push_back({Action::Accept, "EDIT"});
-  else if (sel.kind == ProfileRow::Setting) h.push_back({Action::Accept, "TOGGLE"});
-  else if (sel.kind == ProfileRow::Device) h.push_back({Action::X, "FORGET DEVICE"});
-  h.push_back({Action::Y, "REFRESH"});
-  hints(st, h);
+
 }
 
 }  // namespace vos

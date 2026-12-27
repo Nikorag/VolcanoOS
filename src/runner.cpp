@@ -1,5 +1,7 @@
 #include "runner.hpp"
 
+#include <algorithm>
+
 #include <sstream>
 #include <vector>
 
@@ -111,7 +113,12 @@ bool GameProcess::spawnArgv(const fs::path& exe, const fs::path& workdir, const 
   // Build the child's environment before fork(): allocating after fork in a
   // multithreaded process is unsafe.
   std::vector<std::string> envStore;
-  for (char** e = environ; e && *e; ++e) envStore.push_back(*e);
+  for (char** e = environ; e && *e; ++e) {
+    const std::string kv = *e;
+    // The first entry of a name wins, so one we are about to set must not be there already.
+    const bool replaced = std::any_of(env.begin(), env.end(), [&](const auto& x) { return kv.compare(0, x.first.size() + 1, x.first + "=") == 0; });
+    if (!replaced) envStore.push_back(kv);
+  }
   for (auto& [k, v] : env) envStore.push_back(k + "=" + v);
   std::vector<char*> cenv;
   for (auto& s : envStore) cenv.push_back(s.data());

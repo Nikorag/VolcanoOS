@@ -7,10 +7,17 @@
 - **Install / update / uninstall** native builds: resumable download with a re-signed URL per attempt, SHA-256 verify, libarchive extraction (zip + tar.gz, path-traversal guarded), atomic promote, per-device install sync (`PUT /api/devices`).
 - **Launch** native games as supervised processes (`.app` via `open -W`), with presence heartbeats and wall-clock playtime reporting when the game doesn't self-report.
 - **Web games only** open in a separate renderer (WKWebView on macOS; a Chromium app-mode window elsewhere) using the ticketed URL from `POST /api/library/{slug}/launch`. The web view can't load anything else.
-- **Native pages, no web content:** Achievements, Social (friends, requests, activity, chat), and Profile (stats, privacy settings, devices) are drawn with SDL from the JSON APIs, with an on-screen keyboard for typing. The Store isn't built yet: it needs new endpoints, see [docs/API-GAPS.md](docs/API-GAPS.md).
-- **Controller first**: Xbox / PlayStation / Nintendo glyphs, stick + d-pad repeat, haptic ticks, keyboard fallback. `Start+Select` (or Guide) = Home: leaves a web game, or offers to quit a native one.
+- **Native pages, no web content:** Achievements, Social (friends, requests, activity, chat), and Profile (stats, privacy settings, devices) are drawn with SDL from the JSON APIs, with an on-screen keyboard for typing.
+- **Game pages:** achievements with rarity, leaderboards (everyone or friends), release notes, friends who play, and live game servers to join.
+- **Store:** browse, search and filter; free games go straight into the library, paid ones finish on your phone by QR and appear by themselves. Needs [a small Hub patch](patches/README.md); until then it shows a QR code to the website.
+- **Inbox:** game invites (accepting one starts the game in that lobby), friend requests and recent notifications, with a badge on Home and pop-ups during games.
+- **Downloads:** a queue with progress, speed and cancel, plus every update that's waiting. Checks for free space first.
+- **Settings:** Wi-Fi, Bluetooth, sound (volume, mute, output device), display (screensaver, reduced motion, clock, time zone), storage per game, a live controller tester, system health, restart / shut down, and factory reset.
+- **Console manners:** screensaver, interface sounds, vibration, pinned games, offline mode, volume in the in-game menu.
+- **Controller first**: stick + d-pad repeat, haptic ticks, keyboard fallback. `Start+Select` (or Guide) = Home: leaves a web game, or offers to quit a native one.
 
 - **Apps:** a small framework (`src/apps.hpp`) lets self-contained apps sit beside games on Home (the **Apps** tab). The first is a native **Jellyfin** client: Quick Connect or password sign-in, Continue watching / Next up / libraries / search, show and season pages, resume and watched sync, played through `mpv`. See [docs/APPS.md](docs/APPS.md).
+- **Apps you can add:** **chiaki-ng** (PlayStation Remote Play) and **Orbit** (live TV and media servers) install from the Apps tab, straight from their own projects' releases, checksum verified. Neither is bundled.
 - **In-game overlay:** Home (Guide, or hold Start+Select) opens a Volcano OS menu over a running game, and games can send toasts / achievement pop-ups through a loopback bridge. See [docs/GAME-BRIDGE.md](docs/GAME-BRIDGE.md).
 
 ## Build (macOS)
@@ -20,10 +27,17 @@
     ./build/ZontoVolcano --demo --windowed   # offline fixture library
     ZONTO_API=http://localhost:3100 ./build/ZontoVolcano   # local server
 
-Layout rule (enforced): a key prompt never sits on top of text, a button or another prompt, and a button's label always fits inside it. `tools/ui-lint.sh` renders every demo screen at 16:9 and at the Deck's 16:10 with `--ui-lint` and fails on any violation.
+## Tests
+    ctest --test-dir build --output-on-failure
 
-Options: `--shot out.png --press right,right,a` renders a scripted demo frame to PNG. See `--help`.
+- `unit` (`tests/unit_tests.cpp`): parsers against responses recorded from a real Zonto-Hub, hostile archives, SHA-256, settings, and the `nmcli` / `bluetoothctl` / `wpctl` / `timedatectl` back ends against stand-ins in `tests/fake-bin`.
+- `layout` (`tools/ui-lint.sh`): renders every screen at 16:9 and at the Deck's 16:10 and fails if text overlaps, leaves the screen or doesn't fit its button. `SHOTS=dir tools/ui-lint.sh` keeps the pictures.
+
+`--demo --shot out.png --press right,right,a` renders a scripted demo frame. `--dev --press ...` drives a real run against `ZONTO_API`, with `settle`, `type:` and `shot:` steps. See `--help`.
 Fonts: Figtree (OFL) in `assets/fonts`.
+
+## The case
+[case/](case/README.md) has a 3D-printable volcano case for a Raspberry Pi 5, with the Python that generates it.
 
 ## Console image (Raspberry Pi)
 `./image/build.sh` builds an SD-card image: stripped Raspberry Pi OS Lite that boots straight into Volcano OS, with controller support, networking, and native **Wi-Fi** and **Bluetooth** pages in the launcher (Start -> Network / Bluetooth). See [image/README.md](image/README.md).
@@ -43,4 +57,7 @@ A portable build for the Steam Deck (and any x86_64 Linux desktop):
 It is built on Debian bookworm so it runs against any newer glibc, including SteamOS's. It has not been run on a real Deck yet; the AppImage was checked in a clean container (libraries bundled, fonts present, renders a frame at 1280x800).
 
 ## Status
-Developed and tested on macOS. Linux/Windows code paths (sockets, process spawn, Chromium fallback) are written but untested.
+- **macOS:** developed here; every flow above was run end to end against a local Zonto-Hub.
+- **Linux (arm64: Debian 13, what the Pi image uses, and Debian 12):** builds and passes the unit tests. On Debian 13 both installable apps were installed from their real servers and used with a virtual controller under the console's own compositor, with software graphics. chiaki-ng has not been connected to a PlayStation yet.
+- **Raspberry Pi image:** see [image/README.md](image/README.md) for exactly what has been checked. It has not been booted on a Pi yet, and no physical controller has been tried with this version (the tests use a virtual one).
+- **Windows:** code paths are written but untested.

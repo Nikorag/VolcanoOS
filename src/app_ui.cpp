@@ -40,8 +40,8 @@ std::string clockText() {
   localtime_r(&t, &tmv);
 #endif
   char buf[16];
-  std::strftime(buf, sizeof buf, "%H:%M", &tmv);
-  return buf;
+  std::strftime(buf, sizeof buf, prefs().clock24 ? "%H:%M" : "%I:%M %p", &tmv);
+  return buf[0] == '0' && !prefs().clock24 ? buf + 1 : buf;
 }
 
 std::string elapsedText(double secs) {
@@ -152,6 +152,7 @@ void App::frame(double now, float dt) {
       case Screen::SignIn: drawSignIn(now); break;
       case Screen::Home: drawHome(now, dt); break;
       case Screen::Pages: drawPages(now); break;
+      case Screen::Hub: drawHub(now); break;
       case Screen::System: drawSystem(now); break;
       case Screen::App:
         if (activeApp_) activeApp_->draw(now, dt, input_.style());
@@ -163,9 +164,10 @@ void App::frame(double now, float dt) {
   drawMenu(now);
   osk_.draw(gfx_, input_.style(), now);
   drawToasts(now);
+  if (saver_) drawSaver(now);
 
   // Screen fade-in.
-  float f = ui::easeOut(static_cast<float>((now - screenSince_) / 0.5));
+  float f = prefs().reducedMotion ? 1.f : ui::easeOut(static_cast<float>((now - screenSince_) / 0.5));
   if (f < 1) gfx_.rect(0, 0, gfx_.W(), gfx_.H(), Color(0, 0, 0, static_cast<uint8_t>((1 - f) * 255)));
   gfx_.present();
 }
@@ -194,7 +196,7 @@ static void wordmark(Gfx& g, float cx, float y, float size, double now, bool tag
 }
 
 void App::drawBoot(double now) {
-  bg_.draw(gfx_, now, 0.15f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.15f);
   float W = gfx_.W(), H = gfx_.H();
   drawMark(W / 2, H * 0.36f, 96, now);
   wordmark(gfx_, W / 2, H * 0.47f, 78, now, true);
@@ -208,7 +210,7 @@ void App::drawBoot(double now) {
 }
 
 void App::drawDeviceSignIn(double now) {
-  bg_.draw(gfx_, now, 0.05f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.05f);
   const float W = gfx_.W(), H = gfx_.H();
   drawMark(W / 2, H * 0.115f, 56, now);
   wordmark(gfx_, W / 2, H * 0.165f, 54, now, false);
@@ -288,7 +290,7 @@ void App::drawSignIn(double now) {
   const auto ds = device_.state();
   if (ds == DeviceSignIn::State::Starting || ds == DeviceSignIn::State::Waiting) return drawDeviceSignIn(now);
 
-  bg_.draw(gfx_, now, 0.05f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.05f);
   float W = gfx_.W(), H = gfx_.H();
   drawMark(W / 2, H * 0.26f, 90, now);
   wordmark(gfx_, W / 2, H * 0.36f, 92, now, true);
@@ -352,7 +354,7 @@ void App::drawSignIn(double now) {
 // ---- home ----------------------------------------------------------------------------
 
 void App::drawHome(double now, float dt) {
-  bg_.draw(gfx_, now, 0.18f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.18f);
   const GameEntry* g = selected();
 
   // Track hero changes for the cross-fade and the info slide.
@@ -369,7 +371,7 @@ void App::drawHome(double now, float dt) {
     infoSlug_ = slug;
     infoSlide_ = 0;
   }
-  infoSlide_ = std::min(1.f, infoSlide_ + dt * 4.5f);
+  infoSlide_ = prefs().reducedMotion ? 1.f : std::min(1.f, infoSlide_ + dt * 4.5f);
 
   drawHero(g, now);
   // Scrims so text always reads, whatever the art: dark on the left, fading out by ~80% width.
@@ -387,7 +389,7 @@ void App::drawHome(double now, float dt) {
     TextStyle t = head(54, theme::dim, 4);
     gfx_.text(filter_ == Filter::All ? "NO GAMES YET" : "Nothing here", kHome, 300, t);
     TextStyle s = mono(18, theme::faint, 2);
-    gfx_.text(filter_ == Filter::All ? "Open the menu and visit the store to add some." : "Try another filter with LB / RB.", kHome, 380, s);
+    gfx_.text(filter_ == Filter::All ? "Press Start and visit the store to add some." : "Try another filter.", kHome, 380, s);
   }
   drawShelf(now, dt);
   drawHints(now);
@@ -408,13 +410,12 @@ void App::drawTopBar(double now) {
 
   // Tabs with shoulder glyphs: library filters on Home, pages elsewhere.
   const bool onPages = screen_ == Screen::Pages;
-  const bool onSystem = screen_ == Screen::System;
   const char* labels[4] = {"All", "Installed", "Web", "Apps"};
-  const int nTabs = (onPages || onSystem) ? 3 : kFilters;
-  if (onPages || onSystem)
-    for (int i = 0; i < 3; ++i) labels[i] = onSystem ? SystemPages::label(i) : Pages::label(i);
-  const int activeTab = onSystem ? static_cast<int>(sys_->tab()) : onPages ? static_cast<int>(pages_->tab()) : static_cast<int>(filter_);
-  const PadStyle ps = input_.style();
+  static_assert(Pages::kTabs <= 4);
+  const int nTabs = onPages ? Pages::kTabs : kFilters;
+  if (onPages)
+    for (int i = 0; i < nTabs; ++i) labels[i] = Pages::label(i);
+  const int activeTab = onPages ? static_cast<int>(pages_->tab()) : static_cast<int>(filter_);
 
   auto tabs = [&](bool draw) {
     float x = navX + 6;
@@ -472,6 +473,23 @@ void App::drawTopBar(double now) {
   if (pad) {
     gfx_.circle(rx - 4, cy, 5, theme::ok);
     gfx_.glow(rx - 4, cy, 14, 14, theme::ok.alpha(0.35f));
+    rx -= 18;
+  }
+  // Something is waiting: count on a bell; something is downloading: progress ring.
+  if (inboxCount_ > 0) {
+    rx -= 30;
+    ui::icon(gfx_, ui::Icon::Bell, rx, cy, 28, theme::text);
+    gfx_.circle(rx + 11, cy - 11, 10, theme::magma);
+    TextStyle b = head(14, Color(26, 14, 8), 0);
+    b.align = Align::Center;
+    const std::string n = inboxCount_ > 9 ? "9+" : std::to_string(inboxCount_);
+    gfx_.text(n, rx + 11, cy - 11 - gfx_.measure(n, b).y / 2, b);
+    rx -= 22;
+  }
+  if (const auto jobs = installer_->jobs(); !jobs.empty()) {
+    rx -= 26;
+    gfx_.ring(rx, cy, 14, 3, theme::line);
+    gfx_.arc(rx, cy, 14, 3, -1.5708f, -1.5708f + 6.2831f * std::max(0.03f, jobs.front()->fraction()), theme::magma);
   }
 }
 
@@ -500,14 +518,40 @@ void App::drawTitleBar(const std::string& title) {
 }
 
 void App::drawSystem(double now) {
-  bg_.draw(gfx_, now, 0.62f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.62f);
   sys_->update(now);
   drawTitleBar("Settings");
   sys_->draw(now, input_.style());
 }
 
+void App::drawHub(double now) {
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.62f);
+  drawTitleBar(hub_->title());
+  hub_->draw(now);
+}
+
+// Dark, and nothing stays in one place: the clock drifts so no pixel is lit for long.
+void App::drawSaver(double now) {
+  const float W = gfx_.W(), H = gfx_.H();
+  const float k = ui::easeOut(static_cast<float>((now - saverSince_) / 1.5));
+  gfx_.rect(0, 0, W, H, Color(0, 0, 0, static_cast<uint8_t>(255 * k)));
+  gfx_.lintOcclude();
+  const double t = now * 0.045;
+  const float cx = W / 2 + static_cast<float>(std::sin(t * 1.3)) * (W / 2 - 330), cy = H / 2 + static_cast<float>(std::sin(t)) * (H / 2 - 210);
+  gfx_.logo(cx, cy - 74, 88, 0.55f * k);
+  TextStyle c = head(84, Color(201, 189, 180).alpha(0.7f * k), 0);
+  c.align = Align::Center;
+  gfx_.text(clockText(), cx, cy - 24, c);
+  const auto jobs = installer_->jobs();
+  if (!jobs.empty()) {
+    TextStyle s = head(22, theme::ember.alpha(0.7f * k), 0, false);
+    s.align = Align::Center;
+    gfx_.text(gfx_.ellipsize("Downloading " + jobs.front()->name + ", " + std::to_string(static_cast<int>(jobs.front()->fraction() * 100)) + "%", s, 600), cx, cy + 86, s);
+  }
+}
+
 void App::drawPages(double now) {
-  bg_.draw(gfx_, now, 0.62f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.62f);
   drawTopBar(now);
   pages_->draw(now, 0.016f, input_.style());
 }
@@ -528,7 +572,7 @@ void App::drawHero(const GameEntry* g, double now) {
   const float k = ui::easeOut(static_cast<float>((now - heroSince_) / 0.4));
   auto one = [&](const std::string& u, float a) {
     if (a <= 0 || u.empty()) return;
-    if (const ArtImage* img = art_->get(u)) gfx_.cover(img->tex, img->w, img->h, hx, 0, hw, hh, a, 0.f);
+    if (const ArtImage* img = art_->get(u)) gfx_.imageFeather(img->tex, img->w, img->h, hx, 0, hw, hh, a, 0.35f, 0, 0, 0);
   };
   if (k < 1.f) one(heroPrev_, heroLive_.empty() ? 1 - k : 1.f);
   one(heroLive_, k);
@@ -538,7 +582,13 @@ void App::drawHero(const GameEntry* g, double now) {
     if (const ArtImage* logo = art_->get(g->logoUrl)) {
       float s = 420;
       gfx_.glow(W * 0.74f, 380, 380, 300, ui::tint(g->slug).alpha(0.22f));
-      gfx_.contain(logo->tex, logo->w, logo->h, W * 0.74f - s / 2, 380 - s / 2, s, s, 0.9f * art_->fade(logo, now));
+      const AppModule* app = appFor(g->slug);
+      if (app && app->package()) {  // a solid square icon: keep it clear of the row of tiles above
+        s = 300;
+        gfx_.imageRound(logo->tex, logo->w, logo->h, W * 0.74f - s / 2, 400, s, s, 56, 0.95f * art_->fade(logo, now));
+      } else {
+        gfx_.contain(logo->tex, logo->w, logo->h, W * 0.74f - s / 2, 380 - s / 2, s, s, 0.9f * art_->fade(logo, now));
+      }
     } else if (g) {
       gfx_.glow(W * 0.74f, 380, 420, 320, ui::tint(g->slug).alpha(0.22f));
     }
@@ -619,7 +669,6 @@ void App::drawInfo(const GameEntry* g, double now) {
     gfx_.glow(x0 + ox + 620 * frac, ay + 67, 40, 22, theme::magma.alpha(0.4f));
   } else {
     const float bh = 76;
-    const PadStyle ps = input_.style();
     TextStyle ls = head(26, Color(26, 14, 8), 0);
     float bw = 52 + gfx_.measure(prim.label, ls).x + 52;
     float bx = x0 + ox;
@@ -649,7 +698,7 @@ void App::drawInfo(const GameEntry* g, double now) {
           g->achTotal ? static_cast<float>(g->achUnlocked) / g->achTotal : -1};
   std::string status, sub = "Status";
   Color sc = theme::text;
-  if (inst && g->hasBuild && inst->version != g->build.version) { status = "Update ready"; sc = theme::ember; sub = humanBytes(g->build.sizeBytes) + " download"; }
+  if (inst && newer(*g, *inst)) { status = "Update ready"; sc = theme::ember; sub = humanBytes(g->build.sizeBytes) + " download"; }
   else if (prim.kind == Kind::Running) { status = "Playing now"; sc = theme::ok; sub = "Running"; }
   else if (inst) { status = "Ready to play"; sc = theme::ok; sub = "Installed, v" + inst->version; }
   else if (g->hasBuild) { status = "Not installed"; sub = humanBytes(g->build.sizeBytes) + " download"; }
@@ -660,9 +709,14 @@ void App::drawInfo(const GameEntry* g, double now) {
     const std::string st = app ? app->status() : "";
     c0 = Card{"", "Account", st.empty() ? "Not set up" : st, st.empty() ? theme::dim : theme::text, -1};
     c1 = Card{"", "Type", "App", theme::text, -1};
-    status = prim.kind == Kind::Running ? "Playing now" : "Ready";
+    const AppModule::Package* p = app ? app->package() : nullptr;
+    status = prim.kind == Kind::Running ? "Running now" : "Ready";
     sub = "Status";
     sc = theme::ok;
+    if (p) c1.value = inst ? "App, v" + inst->version : "Optional app";
+    if (p && prim.kind == Kind::Unavailable) { status = "Not on this device"; sc = theme::faint; }
+    else if (p && !inst) { status = "Not installed"; sc = theme::text; sub = "About " + humanBytes(p->approxBytes); }
+    else if (p && inst && newer(*g, *inst)) { status = "Update ready"; sc = theme::ember; sub = "Version " + g->build.version; }
   }
   Card c2{"", sub, status, sc, -1};
 
@@ -747,7 +801,10 @@ void App::drawTile(const GameEntry& g, float x, float y, float s, float focus, d
     TextStyle w = mono(14, theme::text, 0);
     float cw = gfx_.measure("Web", w).x + 22;
     gfx_.rrect(x + 12, y + s - 40, cw, 28, 14, Color(14, 11, 10, 200));
+    const bool cut = x < 0 || x + s > gfx_.W();  // scrolling off the end of the row
+    if (cut) gfx_.lintMute(1);
     gfx_.text("Web", x + 23, y + s - 40 + (28 - gfx_.measure("Web", w).y) / 2, w);
+    if (cut) gfx_.lintMute(-1);
   }
   drawBadge(g, x + s - 29, y + 29, 17, now);
 }
@@ -796,11 +853,11 @@ void App::drawShelf(double now, float dt) {
       const Installed* inst = installer_->installed(g.slug);
       std::string st;
       Color sc = theme::dim;
-      if (inst && g.hasBuild && inst->version != g.build.version) { st = "Update ready"; sc = theme::ember; }
-      else if (p.kind == Kind::Running) { st = "Playing now"; sc = theme::ok; }
+      if (inst && newer(g, *inst)) { st = "Update ready"; sc = theme::ember; }
+      else if (p.kind == Kind::Running) { st = isAppSlug(g.slug) ? "Running now" : "Playing now"; sc = theme::ok; }
       else if (p.kind == Kind::Installing) { st = "Installing"; sc = theme::ember; }
-      else if (inst || g.isWeb()) { st = "Ready to play"; sc = theme::ok; }
-      else if (g.hasBuild) st = "Not installed";
+      else if (inst || g.isWeb()) { st = isAppSlug(g.slug) ? "Ready" : "Ready to play"; sc = theme::ok; }
+      else if (g.hasBuild || p.kind == Kind::Install) st = "Not installed";
       TextStyle ss = head(18, sc.alpha(a), 0);
       float th = nmm.y + 6 + gfx_.measure("A", ss).y;
       gfx_.text(g.name, tx, cy - th / 2, nm);
@@ -843,7 +900,7 @@ void App::drawControlCenter(double now) {
     float rx = W - kHome - gfx_.measure(clock, c).x;
     gfx_.text(clock, rx, sy + 76, c);
     TextStyle on = head(22, Color(212, 200, 191).alpha(k), 0, false);
-    const bool online = ccNetLoaded_ ? ccNet_.online : !offline_;
+    const bool online = ccNetLoaded_ && ccNet_.supported ? ccNet_.online : !offline_;
     std::string label = online ? "Online" : "Offline";
     rx -= 30 + gfx_.measure(label, on).x;
     gfx_.text(label, rx, sy + 80, on);
@@ -888,6 +945,7 @@ void App::drawControlCenter(double now) {
     if (!ccNetLoaded_) t1 = "Checking network";
     else if (ccNet_.wifiEnabled && !ccNet_.ssid.empty()) { t1 = ccNet_.ssid; t2 = "Wi-Fi connected" + (ccNet_.wifiIp.empty() ? std::string() : ", " + ccNet_.wifiIp); }
     else if (ccNet_.wiredConnected) { t1 = "Ethernet"; t2 = ccNet_.wiredIp.empty() ? "Connected" : "Connected, " + ccNet_.wiredIp; }
+    else if (!ccNet_.supported) { t1 = offline_ ? "Offline" : "Online"; t2 = "This computer looks after the network"; }
     else { t1 = "Not connected"; t2 = "Open network settings"; }
     TextStyle n = head(26, theme::text.alpha(k), 0);
     TextStyle sub = head(19, theme::dim.alpha(k), 0, false);
@@ -970,14 +1028,17 @@ void App::drawMenu(double now) {
   ms.wrap = pw - 80;
   ms.lineHeight = 1.15f;
   if (hasMsg) msgH = gfx_.measure(menu_.message, ms).y + 18;
-  float ph = 120 + msgH + menu_.items.size() * rowH + 74;
+  const int nItems = static_cast<int>(menu_.items.size());
+  const int fit = std::max(1, std::min(nItems, static_cast<int>((H - 330 - msgH) / rowH)));
+  const int first = std::max(0, std::min(menu_.sel - fit / 2, nItems - fit));
+  float ph = 106 + msgH + fit * rowH + 12;
   float px = W / 2 - pw / 2, py = H / 2 - ph / 2 + (1 - k) * 24;
 
   gfx_.glow(W / 2, py + ph / 2, pw * 0.9f, ph * 0.9f, theme::magma.alpha(0.10f * k));
   gfx_.rrect(px, py, pw, ph, 32, Color(22, 17, 15, static_cast<uint8_t>(248 * k)));
   gfx_.rrectLine(px, py, pw, ph, 32, 1.5f, theme::line.alpha(k));
 
-  TextStyle t = head(30, theme::text.alpha(k), 5);
+  TextStyle t = head(30, theme::text.alpha(k), 0);
   gfx_.text(gfx_.ellipsize(sentence(menu_.title), t, pw - 80), px + 40, py + 36, t);
   gfx_.rect(px + 40, py + 88, pw - 80, 1, theme::line.alpha(k));
   float y = py + 106;
@@ -986,30 +1047,31 @@ void App::drawMenu(double now) {
     gfx_.text(menu_.message, px + 40, y, ms);
     y += msgH;
   }
-  for (size_t i = 0; i < menu_.items.size(); ++i) {
+  for (int i = first; i < first + fit; ++i) {
     const MenuItem& it = menu_.items[i];
     bool on = static_cast<int>(i) == menu_.sel;
-    float ry = y + i * rowH;
+    float ry = y + (i - first) * rowH;
     if (on) {
       gfx_.rrect(px + 16, ry, pw - 32, rowH - 8, 22, Color(247, 241, 236, static_cast<uint8_t>(36 * k)));
       gfx_.rrectLine(px + 16, ry, pw - 32, rowH - 8, 22, 2, (it.danger ? theme::err : theme::text).alpha(0.9f * k));
     }
     Color lc = !it.enabled ? theme::faint : it.danger ? theme::err : on ? theme::text : theme::dim;
-    TextStyle l = head(24, lc.alpha(k), 3.5f);
+    TextStyle l = head(24, lc.alpha(k), 0);
     float ly = ry + (it.sub.empty() ? (rowH - 8 - gfx_.measure("A", l).y) / 2 : 8);
     gfx_.text(sentence(it.label), px + 44, ly, l);
-    if (!it.sub.empty()) gfx_.text(gfx_.ellipsize(it.sub, mono(14, theme::faint, 1), pw - 120), px + 44, ly + 32, mono(14, (on ? theme::dim : theme::faint).alpha(k), 1));
+    if (!it.sub.empty()) gfx_.text(gfx_.ellipsize(it.sub, head(17, theme::dim, 0, false), pw - 100), px + 44, ly + 31, head(17, theme::dim.alpha(k), 0, false));
   }
-  float hy = py + ph - 52;
-  float hx = px + 40;
-  hx += ui::prompt(gfx_, input_.style(), Action::Accept, "Select", hx, hy, 22, k) + 36;
-  ui::prompt(gfx_, input_.style(), Action::Back, "Back", hx, hy, 22, k);
+  if (fit < nItems) {  // more than fits: where we are in the list
+    const float track = fit * rowH - 8, th = std::max(40.f, track * fit / nItems);
+    gfx_.rrect(px + pw - 10, y, 4, track, 2, Color(247, 241, 236, static_cast<uint8_t>(30 * k)));
+    gfx_.rrect(px + pw - 10, y + (track - th) * first / (nItems - fit), 4, th, 2, theme::text.alpha(0.7f * k));
+  }
 }
 
 // ---- in-session -------------------------------------------------------------------------
 
 void App::drawSession(double now) {
-  bg_.draw(gfx_, now, 0.20f);
+  bg_.draw(gfx_, prefs().reducedMotion ? 10.0 : now, 0.20f);
   const float W = gfx_.W(), H = gfx_.H();
   drawMark(W / 2, H * 0.28f, 84, now);
   TextStyle a = mono(16, theme::magma, 8);
@@ -1032,7 +1094,7 @@ void App::drawSession(double now) {
     st.align = Align::Center;
     gfx_.text(gfx_.ellipsize(gameStatus_, st, W - 300), W / 2, H * 0.66f, st);
   }
-  if (!overlayWin_) {  // no native overlay window on this platform: draw it here
+  if (!overlayWin_ || panelDemo_) {  // no native overlay window on this platform: draw it here
     drawGameToasts(gfx_, now);
     if (panel_) drawPanel(gfx_, now);
   }
@@ -1073,10 +1135,10 @@ void App::drawGameToasts(Gfx& g, double now) {
 void App::drawPanel(Gfx& g, double now) {
   const float W = g.W();
   float k = ui::easeOut(static_cast<float>((now - panelOpened_) / 0.18));
-  bool native = sess_.kind == SessionKind::Native || sess_.kind == SessionKind::App;
   const float pw = 600;
-  float items = native ? 3.f : 2.f;
-  float ph = 250 + items * 74 + (panelFriends_.empty() ? 0 : 60 + std::min<size_t>(5, panelFriends_.size()) * 40) + 70;
+  const std::vector<PanelRow> rows = panelRows();
+  const float items = static_cast<float>(rows.size());
+  float ph = 250 + items * 74 + (panelFriends_.empty() ? 0 : 60 + std::min<size_t>(5, panelFriends_.size()) * 40) + 24;
   float px = 56 - (1 - k) * 60, py = 56;
   (void)W;
   g.rrect(px, py, pw, ph, 12, Color(14, 11, 10, static_cast<uint8_t>(246 * k)));
@@ -1104,19 +1166,33 @@ void App::drawPanel(Gfx& g, double now) {
   }
 
   const bool isApp = sess_.kind == SessionKind::App;
-  const char* labels3[3] = {isApp ? "RESUME" : "RESUME GAME", "SWITCH TO VOLCANO OS", quitArmed_ ? "PRESS AGAIN TO STOP" : isApp ? "STOP PLAYING" : "QUIT GAME"};
-  const char* labels2[2] = {"RESUME GAME", "EXIT TO VOLCANO OS"};
+  const bool web = sess_.kind == SessionKind::WebGame;
+  auto rowLabel = [&](PanelRow r) -> std::string {
+    switch (r) {
+      case PanelRow::Resume: return isApp ? "Resume" : "Resume game";
+      case PanelRow::Type: return "Type text";
+      case PanelRow::Volume: return panelAudio_.muted ? "Volume, muted" : "Volume";
+      case PanelRow::Switch: return "Switch to Volcano OS";
+      default: return web ? "Exit to Volcano OS" : quitArmed_ ? "Press again to stop" : isApp ? "Stop playing" : "Quit game";
+    }
+  };
   float y = py + 190;
-  for (int i = 0; i < static_cast<int>(items); ++i) {
-    bool on = i == panelSel_;
-    bool danger = (native && i == 2) || (!native && i == 1);
-    Color accent = danger ? theme::err : theme::magma;
+  for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+    const bool on = i == panelSel_, danger = rows[i] == PanelRow::Quit;
+    const Color accent = danger ? theme::err : theme::magma;
     if (on) {
       g.hgrad(px + 14, y, pw - 28, 66, accent.alpha(0.32f * k), accent.alpha(0.03f * k));
       g.rect(px + 14, y, 4, 66, accent.alpha(k));
     }
-    TextStyle l = head(22, (danger ? (on ? theme::err : theme::dim) : (on ? theme::text : theme::dim)).alpha(k), 3.5f);
-    g.text(native ? labels3[i] : labels2[i], px + 40, y + (66 - g.measure("A", l).y) / 2, l);
+    TextStyle l = head(23, (danger ? (on ? theme::err : theme::dim) : (on ? theme::text : theme::dim)).alpha(k), 0);
+    g.text(rowLabel(rows[i]), px + 40, y + (66 - g.measure("A", l).y) / 2, l);
+    if (rows[i] == PanelRow::Volume) {
+      TextStyle v = head(20, theme::text.alpha(k), 0);
+      v.align = Align::Right;
+      const std::string pct = std::to_string(panelAudio_.volume) + "%";
+      g.text(pct, px + pw - 36, y + (66 - g.measure(pct, v).y) / 2, v);
+      ui::progressBar(g, px + 280, y + 29, 200, 8, panelAudio_.volume / 100.f, (panelAudio_.muted ? theme::faint : theme::magma).alpha(k), Color(247, 241, 236, static_cast<uint8_t>(40 * k)));
+    }
     y += 74;
   }
   if (!panelFriends_.empty()) {
@@ -1132,9 +1208,6 @@ void App::drawPanel(Gfx& g, double now) {
       y += 40;
     }
   }
-  float hx = px + 36, hy = py + ph - 52;
-  hx += ui::prompt(g, input_.style(), Action::Accept, "Select", hx, hy, 22, k) + 34;
-  ui::prompt(g, input_.style(), Action::Back, "RESUME", hx, hy, 22, k);
 }
 
 }  // namespace vos

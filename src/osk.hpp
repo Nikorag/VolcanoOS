@@ -1,4 +1,4 @@
-// On-screen keyboard: d-pad moves, A types, X deletes, Y toggles shift,
+// On-screen keyboard: d-pad moves, A types, X deletes, Y toggles shift, LB/RB swap to symbols,
 // Start submits, B cancels. A physical keyboard types straight in.
 #pragma once
 
@@ -27,7 +27,7 @@ class Osk {
   size_t maxLen_ = 64;
   std::function<void(const std::string&)> done_;
   int row_ = 1, col_ = 0;
-  bool shift_ = false;
+  bool shift_ = false, symbols_ = false;
   double openedAt_ = 0;
 };
 

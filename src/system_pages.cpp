@@ -25,16 +25,6 @@ TextStyle head(float size, Color c, float tracking = 0, bool bold = true) {
   return t;
 }
 
-int windowStart(const std::vector<float>& h, int sel, float avail) {
-  int start = 0;
-  for (;; ++start) {
-    float sum = 0;
-    for (int i = start; i <= sel && i < static_cast<int>(h.size()); ++i) sum += h[i];
-    if (sum <= avail || start >= sel) break;
-  }
-  return start;
-}
-
 int bars(int signal) { return signal >= 75 ? 4 : signal >= 50 ? 3 : signal >= 25 ? 2 : signal > 0 ? 1 : 0; }
 
 std::string kindOf(const BtDevice& d) {
@@ -60,13 +50,15 @@ struct BtSnap {
 }  // namespace
 
 const char* SystemPages::label(int i) {
-  static const char* l[kTabs] = {"Wi-Fi", "Bluetooth", "System"};
+  static const char* l[kTabs] = {"Wi-Fi", "Bluetooth", "Sound", "Display", "Storage", "Controllers", "System"};
   return l[i];
 }
 
 void SystemPages::open(SysTab t) {
   tab_ = t;
   railFocus_ = false;
+  oSel_ = 0;
+  padTest_ = false;
   switch (t) {
     case SysTab::Wifi:
       lastWifiScan_ = 0;  // let update() kick off a rescan
@@ -78,10 +70,17 @@ void SystemPages::open(SysTab t) {
     case SysTab::About:
       refreshStatus();
       break;
+    case SysTab::Sound: refreshAudio(); break;
+    case SysTab::Display:
+      pool_.run<std::string>(main_, [this] { return sys_.timezone(); }, [this](std::string tz) { tz_ = std::move(tz); });
+      break;
+    case SysTab::Storage: refreshStorage(); break;
+    case SysTab::Controllers: break;
   }
 }
 
 bool SystemPages::handle(Action a) {
+  if (tab_ == SysTab::Controllers && padTest_) return handlePads(a);
   if (a == Action::LB || a == Action::RB) {
     int t = (static_cast<int>(tab_) + (a == Action::RB ? 1 : kTabs - 1)) % kTabs;
     open(static_cast<SysTab>(t));
@@ -103,7 +102,8 @@ bool SystemPages::handle(Action a) {
     }
     return false;
   }
-  if (a == Action::Left && (tab_ != SysTab::About || aSel_ == 0)) {
+  const bool list = tab_ == SysTab::Sound || tab_ == SysTab::Display || tab_ == SysTab::Storage;
+  if (a == Action::Left && !list && (tab_ != SysTab::About || aSel_ == 0)) {
     railFocus_ = true;
     h_.tick();
     return false;
@@ -112,6 +112,8 @@ bool SystemPages::handle(Action a) {
     case SysTab::Wifi: return handleWifi(a);
     case SysTab::Bluetooth: return handleBt(a);
     case SysTab::About: return handleAbout(a);
+    case SysTab::Controllers: return handlePads(a);
+    default: return handleOptions(a);
   }
   return false;
 }
@@ -134,6 +136,10 @@ void SystemPages::update(double now) {
     case SysTab::About:
       if (now - lastStatus_ > 5) refreshStatus();
       break;
+    case SysTab::Sound:
+      if (now - lastAudio_ > 4) refreshAudio();  // a headset may have just connected
+      break;
+    default: break;
   }
 }
 
@@ -238,26 +244,44 @@ bool SystemPages::handleWifi(Action a) {
       connectHidden();
     }
   } else if (a == Action::X && row.kind == WRow::Net && nets_[row.idx].known && busy_.empty()) {
-    WifiNet n0 = nets_[row.idx];
-    h_.confirm("FORGET " + upper(n0.ssid) + "?", "Removes the saved password. You'll need to enter it again to rejoin.", "FORGET NETWORK",
-               [this, n0] {
-                 busy_ = "FORGETTING " + upper(n0.ssid);
-                 pool_.run<NetOp>(
-                     main_, [this, n0] { return net_.wifiForget(n0.ssid); },
-                     [this, n0](NetOp r) {
-                       busy_.clear();
-                       if (!r.ok) bad(r.error);
-                       else h_.toast("FORGOT " + upper(n0.ssid), theme::dim);
-                       refreshWifi(false);
-                     });
-               });
+    forgetWifi(nets_[row.idx]);
   }
   return false;
 }
 
+void SystemPages::forgetWifi(const WifiNet& n0) {
+  h_.confirm("FORGET " + upper(n0.ssid) + "?", "Removes the saved password. You'll need to enter it again to rejoin.", "FORGET NETWORK", [this, n0] {
+    busy_ = "FORGETTING " + upper(n0.ssid);
+    pool_.run<NetOp>(
+        main_, [this, n0] { return net_.wifiForget(n0.ssid); },
+        [this, n0](NetOp r) {
+          busy_.clear();
+          if (!r.ok) bad(r.error);
+          else h_.toast("FORGOT " + upper(n0.ssid), theme::dim);
+          refreshWifi(false);
+        });
+  });
+}
+
 void SystemPages::connectWifi(const WifiNet& n) {
-  if (n.active) return h_.toast("ALREADY CONNECTED TO " + upper(n.ssid), theme::dim);
-  if (n.known || !n.secured()) return runConnect(n.ssid, "", false);
+  if (n.known || n.active) {  // saved: the row has more than one thing to offer
+    std::vector<ui::MenuChoice> m = {n.active ? ui::MenuChoice{"Disconnect", "Stay saved, but leave this network"} : ui::MenuChoice{"Connect", ""}};
+    if (n.known) m.push_back({"Forget", "Remove the saved password", true, true});
+    h_.menu(n.ssid, m, [this, n](int i) {
+      if (i == 1) return forgetWifi(n);
+      if (!n.active) return runConnect(n.ssid, "", false);
+      busy_ = "DISCONNECTING";
+      pool_.run<NetOp>(
+          main_, [this, n] { return net_.wifiDisconnect(n.ssid); },
+          [this](NetOp r) {
+            busy_.clear();
+            if (!r.ok) bad(r.error);
+            refreshWifi(false);
+          });
+    });
+    return;
+  }
+  if (!n.secured()) return runConnect(n.ssid, "", false);
   std::string ssid = n.ssid;
   h_.text("PASSWORD FOR " + upper(ssid), "", 63, [this, ssid](const std::string& pw) {
     if (pw.empty()) return;
@@ -286,7 +310,7 @@ void SystemPages::runConnect(const std::string& ssid, const std::string& pw, boo
         if (r.ok) {
           ok("CONNECTED TO " + upper(ssid));
           if (h_.wifiConnected) h_.wifiConnected();
-        } else if (wasKnown && pw.empty() && r.error == "WRONG PASSWORD") bad("WRONG PASSWORD. PRESS X TO FORGET IT, THEN TRY AGAIN");
+        } else if (wasKnown && pw.empty() && r.error == "WRONG PASSWORD") bad("THE SAVED PASSWORD NO LONGER WORKS. FORGET THE NETWORK, THEN JOIN AGAIN");
         else bad(r.error);
         refreshWifi(false);
       });
@@ -399,13 +423,6 @@ void SystemPages::drawWifi(double now, PadStyle st) {
     }
     float lx = bx - 36;
     if (n.secured()) { ui::icon(g_, ui::Icon::Lock, lx, ry + rowH / 2, 22, theme::dim); lx -= 40; }
-    if (on && n.known) {
-      TextStyle fs = head(17, theme::text, 0);
-      float fw = g_.measure("Forget", fs).x + 36;
-      g_.rrect(lx - fw + 8, ry + rowH / 2 - 20, fw, 40, 20, Color(255, 244, 236, 26));
-      g_.rrectLine(lx - fw + 8, ry + rowH / 2 - 20, fw, 40, 20, 1.2f, theme::line);
-      g_.text("Forget", lx - fw + 8 + 18, ry + rowH / 2 - g_.measure("Forget", fs).y / 2, fs);
-    }
   }
 }
 
@@ -515,38 +532,50 @@ bool SystemPages::handleBt(Action a) {
             refreshBt(on);
           });
     } else if (row.kind == BRow::Dev) {
-      BtDevice d = devs_[row.idx];
-      std::string nm = upper(d.name);
-      const bool disconnecting = d.connected, pairing = !d.paired;
-      busy_ = disconnecting ? "DISCONNECTING " + nm : pairing ? "PAIRING WITH " + nm : "CONNECTING TO " + nm;
-      pool_.run<NetOp>(
-          main_,
-          [this, d, disconnecting, pairing] {
-            return disconnecting ? net_.btDisconnect(d.mac) : pairing ? net_.btPair(d.mac) : net_.btConnect(d.mac);
-          },
-          [this, nm, disconnecting, pairing](NetOp r) {
-            busy_.clear();
-            if (!r.ok) bad(r.error);
-            else if (disconnecting) h_.toast("DISCONNECTED " + nm, theme::dim);
-            else ok((pairing ? "PAIRED WITH " : "CONNECTED TO ") + nm);
-            refreshBt(false);
-          });
+      const BtDevice d = devs_[row.idx];
+      if (!d.paired) return btAction(d), false;
+      h_.menu(d.name, {{d.connected ? "Disconnect" : "Connect", ""}, {"Forget", "Remove the pairing", true, true}}, [this, d](int i) {
+        if (i == 0) btAction(d);
+        else forgetBt(d);
+      });
     }
   } else if (a == Action::X && row.kind == BRow::Dev && devs_[row.idx].paired && busy_.empty()) {
-    BtDevice d = devs_[row.idx];
-    h_.confirm("FORGET " + upper(d.name) + "?", "Removes the pairing. Put it back in pairing mode to use it again.", "FORGET DEVICE", [this, d] {
-      busy_ = "REMOVING " + upper(d.name);
-      pool_.run<NetOp>(
-          main_, [this, d] { return net_.btRemove(d.mac); },
-          [this, d](NetOp r) {
-            busy_.clear();
-            if (!r.ok) bad(r.error);
-            else h_.toast("FORGOT " + upper(d.name), theme::dim);
-            refreshBt(false);
-          });
-    });
+    forgetBt(devs_[row.idx]);
   }
   return false;
+}
+
+// Connect, disconnect or pair, whichever the device's state calls for.
+void SystemPages::btAction(const BtDevice& d) {
+  const std::string nm = upper(d.name);
+  const bool disconnecting = d.connected, pairing = !d.paired;
+  busy_ = disconnecting ? "DISCONNECTING " + nm : pairing ? "PAIRING WITH " + nm : "CONNECTING TO " + nm;
+  pool_.run<NetOp>(
+      main_,
+      [this, d, disconnecting, pairing] {
+        return disconnecting ? net_.btDisconnect(d.mac) : pairing ? net_.btPair(d.mac) : net_.btConnect(d.mac);
+      },
+      [this, nm, disconnecting, pairing](NetOp r) {
+        busy_.clear();
+        if (!r.ok) bad(r.error);
+        else if (disconnecting) h_.toast("DISCONNECTED " + nm, theme::dim);
+        else ok((pairing ? "PAIRED WITH " : "CONNECTED TO ") + nm);
+        refreshBt(false);
+      });
+}
+
+void SystemPages::forgetBt(const BtDevice& d) {
+  h_.confirm("FORGET " + upper(d.name) + "?", "Removes the pairing. Put it back in pairing mode to use it again.", "FORGET DEVICE", [this, d] {
+    busy_ = "REMOVING " + upper(d.name);
+    pool_.run<NetOp>(
+        main_, [this, d] { return net_.btRemove(d.mac); },
+        [this, d](NetOp r) {
+          busy_.clear();
+          if (!r.ok) bad(r.error);
+          else h_.toast("FORGOT " + upper(d.name), theme::dim);
+          refreshBt(false);
+        });
+  });
 }
 
 void SystemPages::drawBt(double now, PadStyle st) {
@@ -619,7 +648,7 @@ void SystemPages::drawBt(double now, PadStyle st) {
   int first = 1;
   {
     float avail = bottom - y;
-    first = windowStart(std::vector<float>(hs.begin() + 1, hs.end()), std::max(0, bSel_ - 1), avail) + 1;
+    first = ui::windowStart(std::vector<float>(hs.begin() + 1, hs.end()), std::max(0, bSel_ - 1), avail) + 1;
     first = std::max(1, first);
   }
   float yy = y;
@@ -667,128 +696,26 @@ void SystemPages::drawBt(double now, PadStyle st) {
         ui::progressBar(g_, ex - 64 - 90, cy - 3, 90, 6, d.battery / 100.f, Color(158, 194, 255), Color(247, 241, 236, 40));
         ex -= 64 + 90 + 20;
       }
-      if (on) {
-        TextStyle fs = head(17, theme::text, 0);
-        float fw = g_.measure("Forget", fs).x + 36;
-        g_.rrect(ex - fw, cy - 20, fw, 40, 20, Color(255, 244, 236, 26));
-        g_.rrectLine(ex - fw, cy - 20, fw, 40, 20, 1.2f, theme::line);
-        g_.text("Forget", ex - fw + 18, cy - g_.measure("Forget", fs).y / 2, fs);
-      }
     }
     yy += hs[i];
   }
 }
 
-// ---- About / power ------------------------------------------------------------------------
-
-void SystemPages::refreshStatus() {
-  lastStatus_ = nowSeconds();
-  pool_.run<NetStatus>(
-      main_, [this] { return net_.status(); },
-      [this](NetStatus s) {
-        st_ = s;
-        stLoaded_ = true;
-      });
-}
-
-bool SystemPages::handleAbout(Action a) {
-  if (a == Action::Left || a == Action::Right || a == Action::Up || a == Action::Down) {
-    int d = (a == Action::Right || a == Action::Down) ? 1 : -1;
-    int s = std::max(0, std::min(2, aSel_ + d));
-    if (s != aSel_) {
-      aSel_ = s;
-      h_.tick();
-    }
-    return false;
-  }
-  if (a != Action::Accept) return false;
-  if (aSel_ == 2) {
-    if (h_.quit) h_.quit();
-    return false;
-  }
-  if (!net_.canPower()) return false;
-  const bool reboot = aSel_ == 0;
-  h_.confirm(reboot ? "RESTART THE CONSOLE?" : "SHUT DOWN THE CONSOLE?",
-             reboot ? "Any running game will be closed." : "Wait for the light to stop blinking before you unplug it.",
-             reboot ? "RESTART" : "SHUT DOWN", [this, reboot] {
-               pool_.run<NetOp>(
-                   main_, [this, reboot] { return net_.power(reboot); },
-                   [this](NetOp r) {
-                     if (!r.ok) bad(r.error);
-                   });
-             });
-  return false;
-}
-
-void SystemPages::drawAbout(double now, PadStyle st) {
-  (void)now; (void)st;
-  const float W = g_.W();
-  const float x0 = kMainX, w = W - kHomeM - kMainX;
-  float y = kMainTop;
-  g_.rrect(x0, y, w, 166, 32, Color(255, 244, 236, 13));
-  g_.rrectLine(x0, y, w, 166, 32, 1.2f, theme::line);
-  float lw = g_.logo(x0 + 34 + 48, y + 83, 80);
-  float tx = x0 + 34 + std::max(lw, 96.f) + 28;
-  g_.text("Volcano OS", tx, y + 38, head(36, theme::text, 0));
-  g_.text("Version " VOS_VERSION, tx, y + 92, head(20, theme::dim, 0, false));
-  y += 166 + 24;
-
-  auto cell = [&](float cx, float cy, float cw, const char* k, const std::string& v, Color c, float vs) {
-    g_.rrect(cx, cy, cw, 104, 24, Color(255, 244, 236, 10));
-    g_.text(k, cx + 30, cy + 20, head(18, theme::faint, 0, false));
-    TextStyle t = head(vs, c, 0);
-    g_.text(g_.ellipsize(v, t, cw - 60), cx + 30, cy + 54, t);
-  };
-  const float cw = (w - 16) / 2;
-  std::string net = st_.online ? (st_.wiredConnected ? "Ethernet" : st_.ssid) : "Offline";
-  std::string ip = !st_.wiredIp.empty() ? st_.wiredIp : st_.wifiIp;
-  int pads = h_.padCount ? h_.padCount() : 0;
-  cell(x0, y, cw, "Network", net, st_.online ? theme::ok : theme::warn, 24);
-  cell(x0 + cw + 16, y, cw, "IP address", ip.empty() ? "-" : ip, theme::text, 24);
-  y += 104 + 16;
-  cell(x0, y, cw, "Controllers", std::to_string(pads) + (pads == 1 ? " connected" : " connected"), theme::text, 24);
-  cell(x0 + cw + 16, y, cw, "Network backend", net_.name(), theme::text, 24);
-  y += 104 + 16;
-  cell(x0, y, w, "Data folder", dataDir().string(), theme::text, 22);
-  y += 104 + 22;
-
-  g_.text("Power", x0 + 8, y, head(20, theme::dim, 0));
-  y += 38;
-  const bool can = net_.canPower();
-  const char* titles[3] = {"Restart", "Shut down", "Quit Volcano OS"};
-  ui::Icon icons[3] = {ui::Icon::Restart, ui::Icon::Power, ui::Icon::Quit};
-  const float bw = (w - 32) / 3;
-  for (int i = 0; i < 3; ++i) {
-    float bx = x0 + i * (bw + 16);
-    bool on = !railFocus_ && aSel_ == i;
-    bool usable = i == 2 || can;
-    g_.rrect(bx, y, bw, 96, 28, Color(255, 244, 236, on ? 23 : 10));
-    if (on) ui::focusRing(g_, bx, y, bw, 96, 28);
-    else g_.rrectLine(bx, y, bw, 96, 28, 1.2f, theme::line);
-    TextStyle t = head(24, (usable ? theme::text : theme::faint), 0);
-    float tw = g_.measure(titles[i], t).x;
-    float gx = bx + bw / 2 - (tw + 40) / 2;
-    ui::icon(g_, icons[i], gx + 14, y + 48, 28, usable ? theme::text : theme::faint);
-    g_.text(titles[i], gx + 40, y + 48 - g_.measure(titles[i], t).y / 2, t);
-  }
-  if (!can) g_.text("Restart and shut down aren't available on this system.", x0 + 8, y + 96 + 20, head(18, theme::faint, 0, false));
-}
-
 // ---- shared -------------------------------------------------------------------------------------
 
-// Left-hand section list (Wi-Fi, Bluetooth, System).
+// Left-hand section list.
 void SystemPages::drawRail() {
-  const char* names[3] = {"Wi-Fi", "Bluetooth", "System"};
-  ui::Icon icons[3] = {ui::Icon::Wifi, ui::Icon::Bluetooth, ui::Icon::Expand};
+  static const ui::Icon icons[kTabs] = {ui::Icon::Wifi, ui::Icon::Bluetooth, ui::Icon::Speaker, ui::Icon::Display,
+                                        ui::Icon::Storage, ui::Icon::Gamepad, ui::Icon::Chip};
   float y = kMainTop;
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < kTabs; ++i) {
     bool active = static_cast<int>(tab_) == i;
     g_.rrect(kHomeM, y, 400, 76, 24, active ? theme::text : Color(0, 0, 0, 0));
     if (active && railFocus_) ui::focusRing(g_, kHomeM, y, 400, 76, 24);
     Color ink = active ? Color(22, 15, 11) : Color(212, 200, 191);
     ui::icon(g_, icons[i], kHomeM + 26 + 14, y + 38, 28, ink);
     TextStyle t = head(24, ink, 0);
-    g_.text(names[i], kHomeM + 26 + 28 + 18, y + 38 - g_.measure(names[i], t).y / 2, t);
+    g_.text(label(i), kHomeM + 26 + 28 + 18, y + 38 - g_.measure(label(i), t).y / 2, t);
     y += 84;
   }
   g_.rect(kHomeM + 8, y + 16, 384, 1, theme::line);
@@ -811,6 +738,8 @@ void SystemPages::draw(double now, PadStyle style) {
     case SysTab::Wifi: drawWifi(now, style); break;
     case SysTab::Bluetooth: drawBt(now, style); break;
     case SysTab::About: drawAbout(now, style); break;
+    case SysTab::Controllers: drawPads(now); break;
+    default: drawOptions(now); break;
   }
 }
 

@@ -1,60 +1,105 @@
 #!/usr/bin/env bash
-# Layout rule check: no key prompt may sit on top of text, a button or another prompt,
-# and a button's label must fit inside it. Renders every demo screen (and a few
-# interaction states) with --ui-lint and fails if any breaks the rule.
+# Layout check. Renders every demo screen (and a number of interaction states) with
+# --ui-lint and fails if a label doesn't fit its button, text runs off the screen or over
+# other text, or nothing was drawn at all.
 #
 #   tools/ui-lint.sh [path/to/ZontoVolcano]
+#   SHOTS=dir tools/ui-lint.sh    keep the pictures
+#   JOBS=n    tools/ui-lint.sh    how many to render at once (default: 10)
 set -uo pipefail
 
 BIN="${1:-$(dirname "$0")/../build/ZontoVolcano}"
 [ -x "$BIN" ] || { echo "binary not found: $BIN (build first: cmake --build build)" >&2; exit 2; }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-export VOS_DATA_DIR="$TMP/data"
+OUT="${SHOTS:-$TMP/shots}"
+mkdir -p "$OUT" "$TMP/fail"
 
 # name | extra args
 CASES=(
   "home|"
-  "home, game menu|--press x"
-  "home, system menu|--press start"
-  "sign in|--screen signin"
-  "sign in with code|--screen signin-phone"
+  "home-game-menu|--press x"
+  "home-control-centre|--press start"
+  "home-apps|--press right,right,right"
+  "home-library|--press down,down"
+  "saver|--screen saver"
+  "signin|--screen signin"
+  "signin-code|--screen signin-phone"
   "wifi|--screen wifi"
-  "wifi, other network|--screen wifi --press down,down,down,down,down,down,down"
+  "wifi-other|--screen wifi --press down,down,down,down,down,down,down"
+  "wifi-menu|--screen wifi --press a"
   "bluetooth|--screen bluetooth"
+  "bluetooth-menu|--screen bluetooth --press a"
+  "sound|--screen sound"
+  "display|--screen display"
+  "display-end|--screen display --press down,down,down,down,down,down,down,down"
+  "storage|--screen storage"
+  "storage-menu|--screen storage --press a"
+  "controllers|--screen controllers"
+  "controllers-test|--screen controllers --press pad:plug,a,pad:+a,pad:righttrigger=1,pad:leftx=-0.8"
   "about|--screen about"
+  "game|--screen game"
+  "game-achievements|--screen game-achievements"
+  "game-boards|--screen game-boards"
+  "game-notes|--screen game-notes"
+  "game-servers|--screen game-servers"
+  "store|--screen store"
+  "product|--screen product"
+  "product-buy|--screen product-buy"
+  "inbox|--screen inbox"
+  "downloads|--screen downloads"
+  "panel|--screen panel"
   "achievements|--screen achievements"
   "social|--screen social"
+  "social-menu|--screen social --press a"
   "profile|--screen profile"
-  "home, apps tab|--press right,right,right"
-  "jellyfin home|--screen jellyfin"
-  "jellyfin library|--screen jellyfin-grid"
-  "jellyfin show|--screen jellyfin-detail"
-  "jellyfin users|--screen jellyfin-users"
-  "jellyfin movie|--screen jellyfin-movie"
-  "jellyfin servers|--screen jellyfin-setup"
-  "jellyfin quick connect|--screen jellyfin-code"
-  "jellyfin password|--screen jellyfin-password"
+  "jellyfin|--screen jellyfin"
+  "jellyfin-grid|--screen jellyfin-grid"
+  "jellyfin-detail|--screen jellyfin-detail"
+  "jellyfin-users|--screen jellyfin-users"
+  "jellyfin-movie|--screen jellyfin-movie"
+  "jellyfin-setup|--screen jellyfin-setup"
+  "jellyfin-code|--screen jellyfin-code"
+  "jellyfin-password|--screen jellyfin-password"
+  "chiaki|--screen chiaki"
+  "chiaki-problem|--screen chiaki-problem"
+  "chiaki-tile|--screen chiaki-tile"
+  "chiaki-menu|--screen chiaki-menu"
+  "chiaki-installing|--screen chiaki-tile --press a"
+  "chiaki-installed|--screen chiaki-tile --press a,wait:4.2,x"
+  "chiaki-panel|--screen chiaki-panel"
+  "orbit|--screen orbit"
+  "orbit-problem|--screen orbit-problem"
+  "orbit-menu|--screen orbit-menu"
+  "orbit-panel|--screen orbit-panel"
 )
 
 # 16:9 (TV) and 16:10 (Steam Deck): narrower screens are where layouts collide.
 SIZES=(1920x1080 1280x800)
 
-fail=0
+one() {
+  local size="$1" name="${2%%|*}" args="${2#*|}" id out code
+  id="$name-$size"
+  # shellcheck disable=SC2086
+  out="$(VOS_DATA_DIR="$TMP/data-$id" "$BIN" --demo --windowed --size "$size" --ui-lint $args --shot "$OUT/$id.png" --shot-frame 130 2>&1)"
+  code=$?
+  if [ $code -eq 0 ]; then
+    printf '  ok    %s\n' "$id"
+  else
+    : >"$TMP/fail/$id"
+    printf '  FAIL  %s (exit %s)\n%s\n' "$id" "$code" "$(printf '%s\n' "$out" | grep -E 'UI LINT|blank|failed' | sort -u | sed 's/^/          /')"
+  fi
+}
+
+n=0
 for size in "${SIZES[@]}"; do
-  echo "$size"
   for c in "${CASES[@]}"; do
-    name="${c%%|*}"; args="${c#*|}"
-    # shellcheck disable=SC2086
-    out="$("$BIN" --demo --windowed --size "$size" --ui-lint $args --shot "$TMP/shot.png" --shot-frame 90 2>&1)"
-    code=$?
-    if [ $code -eq 0 ]; then
-      printf '  ok    %s\n' "$name"
-    else
-      fail=1
-      printf '  FAIL  %s\n' "$name"
-      printf '%s\n' "$out" | grep 'UI LINT' | sed 's/^/          /'
-    fi
+    one "$size" "$c" &
+    n=$((n + 1))
+    [ $((n % ${JOBS:-10})) -eq 0 ] && wait
   done
 done
-exit $fail
+wait
+failed=$(find "$TMP/fail" -type f | wc -l | tr -d ' ')
+echo "$n checked, $failed failed"
+[ "$failed" -eq 0 ]

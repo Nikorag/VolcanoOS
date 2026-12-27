@@ -10,13 +10,16 @@
 namespace vos {
 
 namespace {
-// Four letter rows plus a command row (SHIFT / SPACE / DELETE / DONE).
+// Four rows of keys plus a command row. Between them the two layers cover all of printable ASCII,
+// which is what a Wi-Fi password may contain.
 const char* kRows[4] = {"1234567890", "qwertyuiop", "asdfghjkl_", "zxcvbnm.-@"};
+const char* kSymbols[4] = {"1234567890", "!\"#$%&'()*", "+,-./:;<=>", "?[\\]^`{|}~"};
+constexpr int kCmdCount = 5;
 constexpr int kCmdRow = 4;
-const char* kCmds[4] = {"SHIFT", "SPACE", "DELETE", "DONE"};
+const char* kCmds[kCmdCount] = {"SHIFT", "SYMBOLS", "SPACE", "DELETE", "DONE"};
 
-std::string keyAt(int r, int c, bool shift) {
-  char ch = kRows[r][c];
+std::string keyAt(int r, int c, bool shift, bool symbols) {
+  char ch = symbols ? kSymbols[r][c] : kRows[r][c];
   if (shift && ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
   return std::string(1, ch);
 }
@@ -32,6 +35,7 @@ void Osk::show(const std::string& title, const std::string& initial, size_t maxL
   row_ = 1;
   col_ = 0;
   shift_ = false;
+  symbols_ = false;
   openedAt_ = nowSeconds();
 }
 
@@ -58,37 +62,42 @@ void Osk::submit() {
 
 bool Osk::handle(Action a) {
   if (!open_) return false;
+  const bool wasGrid = row_ != kCmdRow;
   switch (a) {
     case Action::Up: row_ = (row_ + kCmdRow) % (kCmdRow + 1); break;
     case Action::Down: row_ = (row_ + 1) % (kCmdRow + 1); break;
     case Action::Left: {
-      int n = row_ == kCmdRow ? 4 : 10;
+      int n = row_ == kCmdRow ? kCmdCount : 10;
       col_ = (col_ + n - 1) % n;
       break;
     }
     case Action::Right: {
-      int n = row_ == kCmdRow ? 4 : 10;
+      int n = row_ == kCmdRow ? kCmdCount : 10;
       col_ = (col_ + 1) % n;
       break;
     }
     case Action::Accept:
       if (row_ == kCmdRow) {
         if (col_ == 0) shift_ = !shift_;
-        else if (col_ == 1) typeText(" ");
-        else if (col_ == 2) backspace();
+        else if (col_ == 1) symbols_ = !symbols_;
+        else if (col_ == 2) typeText(" ");
+        else if (col_ == 3) backspace();
         else submit();
       } else {
-        typeText(keyAt(row_, col_, shift_));
+        typeText(keyAt(row_, col_, shift_, symbols_));
         shift_ = false;
       }
       break;
     case Action::X: backspace(); break;
     case Action::Y: shift_ = !shift_; break;
+    case Action::LB:
+    case Action::RB: symbols_ = !symbols_; break;
     case Action::Start: submit(); break;
     case Action::Back: cancel(); break;
     default: break;
   }
-  if (row_ == kCmdRow) col_ = std::min(col_, 3);
+  if (row_ == kCmdRow && wasGrid) col_ /= 2;  // land under the key we came from
+  else if (row_ != kCmdRow && !wasGrid) col_ = col_ * 2;
   return true;
 }
 
@@ -111,9 +120,9 @@ void Osk::draw(Gfx& g, PadStyle style, double now) {
   t.font = Font::Head;
   t.bold = true;
   t.size = 26;
-  t.tracking = 5;
+  t.tracking = 1.5f;
   t.color = theme::text.alpha(k);
-  g.text(title_, px + 40, py + 28, t);
+  g.text(g.ellipsize(title_, t, pw - 80), px + 40, py + 28, t);
 
   // Text field with a blinking caret.
   float fy = py + 82, fh = 56;
@@ -146,26 +155,26 @@ void Osk::draw(Gfx& g, PadStyle style, double now) {
       kt.size = 30;
       kt.align = Align::Center;
       kt.color = on ? Color(20, 10, 6) : theme::text;
-      std::string label = keyAt(r, c, shift_);
+      std::string label = keyAt(r, c, shift_, symbols_);
       g.text(label, x + cell / 2, y + (cell - g.measure(label, kt).y) / 2, kt);
     }
   }
-  // Command row: four wide keys.
-  float cw = (gridW - 3 * gap) / 4;
-  for (int c = 0; c < 4; ++c) {
+  // Command row: wide keys.
+  float cw = (gridW - (kCmdCount - 1) * gap) / kCmdCount;
+  for (int c = 0; c < kCmdCount; ++c) {
     float x = gx + c * (cw + gap), y = gy + 4 * (cell + gap);
     bool on = (row_ == kCmdRow && col_ == c);
-    bool lit = (c == 0 && shift_) || c == 3;
+    bool lit = (c == 0 && shift_) || (c == 1 && symbols_) || c == kCmdCount - 1;
     if (on) g.glow(x + cw / 2, y + cell / 2, cw * 0.7f, cell, theme::magma.alpha(0.25f));
     g.rrect(x, y, cw, cell, 8, on ? Color(255, 106, 31, 255) : lit ? Color(70, 40, 24) : theme::panelHi);
     TextStyle kt;
     kt.font = Font::Head;
     kt.bold = true;
     kt.size = 22;
-    kt.tracking = 4;
+    kt.tracking = 1;
     kt.align = Align::Center;
     kt.color = on ? Color(20, 10, 6) : theme::text;
-    g.text(kCmds[c], x + cw / 2, y + (cell - g.measure("A", kt).y) / 2, kt);
+    g.text(c == 1 && symbols_ ? "ABC" : kCmds[c], x + cw / 2, y + (cell - g.measure("A", kt).y) / 2, kt);
   }
 
   float hy = py + ph - 52, hx = px + 40;

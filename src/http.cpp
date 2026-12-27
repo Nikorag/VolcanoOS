@@ -66,7 +66,9 @@ HttpResponse httpRequest(const HttpRequest& req) {
   if (!req.bearer.empty()) headers = curl_slist_append(headers, ("Authorization: Bearer " + req.bearer).c_str());
   if (!req.contentType.empty()) headers = curl_slist_append(headers, ("Content-Type: " + req.contentType).c_str());
   for (const auto& h : req.headers) headers = curl_slist_append(headers, h.c_str());
-  headers = curl_slist_append(headers, "Accept: application/json");
+  bool accept = false;
+  for (const auto& h : req.headers) accept = accept || strncasecmp(h.c_str(), "accept:", 7) == 0;
+  if (!accept) headers = curl_slist_append(headers, "Accept: application/json");
 
   HeaderSink sink{&out.setCookies};
   curl_easy_setopt(c, CURLOPT_URL, req.url.c_str());
@@ -173,6 +175,10 @@ DownloadResult httpDownload(const DownloadRequest& req) {
   curl_easy_setopt(c, CURLOPT_URL, req.url.c_str());
   curl_easy_setopt(c, CURLOPT_USERAGENT, kUserAgent);
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  if (!req.bearer.empty()) {  // libcurl drops this when a redirect leaves the host (registries redirect to storage)
+    curl_easy_setopt(c, CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
+    curl_easy_setopt(c, CURLOPT_XOAUTH2_BEARER, req.bearer.c_str());
+  }
   curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
   // Stall detection instead of a total timeout: archives are gigabytes.
