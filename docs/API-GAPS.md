@@ -6,9 +6,8 @@ like the rest of `/api`, JSON in/out, errors as `{ "error": string }`.
 
 ## 1. Store
 
-**Browsing: patch ready.** The Store page reads `GET /api/store/products` and
-`GET /api/store/products/[slug]`. The Hub doesn't have them yet; they are in
-[../patches/zonto-hub-store-catalogue.patch](../patches/zonto-hub-store-catalogue.patch). While they are missing (404)
+**Browsing: done.** The Store page reads `GET /api/store/products` and
+`GET /api/store/products/[slug]`, live in the Hub since 0936f71. Against a Hub without them (404)
 the page shows a QR code to the website's store instead.
 
 **Free games** are added from the console with the existing `POST /api/store/claim`.
