@@ -4,7 +4,9 @@
 
 Adds the two public, read-only endpoints Volcano OS's Store is drawn from:
 `GET /api/store/products` and `GET /api/store/products/[slug]`. Published listings only, no new tables.
-Until it is deployed the Store page shows a QR code to the website instead; everything else works.
+Against a Hub without them the Store page shows a QR code to the website instead; everything else works.
+
+**Already in Zonto-Hub and live** (0936f71; nothing to apply); kept for reference.
 
     git apply --check /path/to/VolcanoOS/patches/zonto-hub-store-catalogue.patch
     git apply /path/to/VolcanoOS/patches/zonto-hub-store-catalogue.patch
