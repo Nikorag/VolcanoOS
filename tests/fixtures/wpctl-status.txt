@@ -1,0 +1,29 @@
+PipeWire 'pipewire-0' [0.3.65, volcano@volcano, cookie:1234567]
+ └─ Clients:
+        31. pipewire                            [0.3.65, volcano@volcano, pid:700]
+        33. WirePlumber                         [0.3.65, volcano@volcano, pid:699]
+
+Audio
+ ├─ Devices:
+ │      42. Built-in Audio                      [alsa]
+ │      43. USB Headset                         [alsa]
+ │  
+ ├─ Sinks:
+ │  *   50. Built-in Audio Digital Stereo (HDMI) [vol: 0.45 MUTED]
+ │      51. USB Headset Analog Stereo           [vol: 1.00]
+ │  
+ ├─ Sink endpoints:
+ │  
+ ├─ Sources:
+ │  *   52. USB Headset Mono                    [vol: 1.00]
+ │  
+ ├─ Source endpoints:
+ │  
+ └─ Streams:
+
+Video
+ ├─ Devices:
+ │  
+ ├─ Sinks:
+ │  
+ └─ Streams:

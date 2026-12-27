@@ -57,3 +57,40 @@ VOS_MPV=tools/fake-mpv.py FAKE_MPV_LOG=/tmp/mpv.log \
 ```
 
 `--demo --screen jellyfin | jellyfin-detail | jellyfin-movie | jellyfin-grid | jellyfin-setup | jellyfin-code | jellyfin-password` render fixture screens (they are part of `tools/ui-lint.sh`).
+
+## Apps the player installs (`src/ext_apps.*`)
+
+Volcano OS does not include these. Each sits in the **Apps** tab as *Not installed* until the player chooses **Install**, and is then downloaded from its own project's official release.
+
+| | chiaki-ng (PlayStation Remote Play) | Orbit (live TV and media servers) |
+| --- | --- | --- |
+| Comes from | the AppImage on its GitHub release | the browser build that its release workflow publishes as a container image; only the layer with the site is downloaded |
+| Download / on disk | 158 MB / 425 MB | 1.7 MB / 3.3 MB |
+| Runs as | its own program | Chromium, showing files served from this device |
+| Needs | Linux, C library 2.38 or newer (Debian 13), Vulkan 1.2 or OpenGL | Chromium |
+
+- **Checked.** A download is only used if it matches the SHA-256 published with the release. A release without one isn't installed. chiaki-ng is also started once, without a screen, before it replaces the previous version.
+- **Updates** are looked for when the library refreshes (at most every 6 hours) and never get in the way of opening the app: *Update to ...* is in the app's menu (X).
+- **Uninstall** keeps the app's settings. **Uninstall and forget** and a factory reset remove them. They live in `app-data/<id>/` in the data directory, readable only by the console's user.
+- **Nothing goes to Zonto** about these apps.
+
+### Using chiaki-ng
+
+The guide page opens the first time, and later from the app's menu (*How it works*).
+
+- **To quit:** hold **Start + Select** for a second, then choose *Stop playing* twice. On chiaki-ng's own main screen, Back offers to quit as well. The Guide button is the PlayStation button here, so it doesn't open the Volcano OS menu.
+- **To type:** move to a text box, open the same menu and choose *Type text*. (chiaki-ng has no on-screen keyboard. The text is sent with `wtype`, which the console image includes.)
+- Holding Start + Select also reaches the PlayStation as Options + Create, because chiaki-ng reads the controller itself. While the menu or keyboard is open the controller is Volcano's alone.
+- If it stops straight away, its guide page offers the other graphics mode (Vulkan or OpenGL).
+
+### Using Orbit
+
+D-pad and A / B as usual, X for "hold OK", Y play / pause, LB / RB rewind and fast forward. The on-screen keyboard opens by itself for text boxes. Quit from its sidebar or from the Volcano OS menu.
+
+Orbit's browser build can't play everything its Android app can: MPEG-2 video and AC-3 sound, common on broadcast TV, are not supported by the browser.
+
+`src/webhost.*` serves the site on `localhost:47831` (this device only) and adds a small script that turns controller presses into the keys Orbit expects. The port is fixed because the browser files Orbit's settings under it. The browser's cross-site check is switched off for Orbit's own profile, because playlists and media servers rarely allow web pages to read them; the page can't load code from anywhere else.
+
+### Adding another
+
+Derive from `ExternalApp`, fill in `pkg_` (where it comes from, its size, a credit line) and `start()`, and register it in `App::initApps()`. `packages::githubRelease` and `packages::containerLayer` cover the two kinds of source. `VOS_GITHUB_API` and `VOS_GHCR` point them at a test server.

@@ -1,6 +1,7 @@
 #include "input.hpp"
 
 #include <cmath>
+#include <cstdlib>
 
 #ifdef __linux__
 #include <dirent.h>
@@ -106,6 +107,7 @@ void Input::keyWatcherMain() {}
 
 void Input::shutdown() {
   stopKeyWatcher();
+  if (virtual_) scriptPad("unplug");
   for (auto& [id, pad] : pads_) SDL_GameControllerClose(pad);
   pads_.clear();
 }
@@ -133,26 +135,79 @@ void Input::closePad(SDL_JoystickID id) {
   refreshStyle();
 }
 
-void Input::refreshStyle() {
-  if (pads_.empty()) {
-    style_ = PadStyle::Keyboard;
-    return;
-  }
-  switch (SDL_GameControllerGetType(pads_.begin()->second)) {
+static PadStyle styleOf(SDL_GameController* pad) {
+  switch (SDL_GameControllerGetType(pad)) {
     case SDL_CONTROLLER_TYPE_PS3:
     case SDL_CONTROLLER_TYPE_PS4:
-    case SDL_CONTROLLER_TYPE_PS5:
-      style_ = PadStyle::PlayStation;
-      break;
+    case SDL_CONTROLLER_TYPE_PS5: return PadStyle::PlayStation;
     case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO:
     case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
     case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
-    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
-      style_ = PadStyle::Nintendo;
-      break;
-    default:
-      style_ = PadStyle::Xbox;
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return PadStyle::Nintendo;
+    default: return PadStyle::Xbox;
   }
+}
+
+void Input::refreshStyle() { style_ = pads_.empty() ? PadStyle::Keyboard : styleOf(pads_.begin()->second); }
+
+std::vector<Input::PadInfo> Input::pads() const {
+  std::vector<PadInfo> out;
+  for (auto& [id, pad] : pads_) {
+    PadInfo p;
+    const char* n = SDL_GameControllerName(pad);
+    p.name = n ? n : "Controller";
+    p.style = styleOf(pad);
+    switch (SDL_JoystickCurrentPowerLevel(SDL_GameControllerGetJoystick(pad))) {
+      case SDL_JOYSTICK_POWER_EMPTY: p.wireless = true; p.battery = 5; break;
+      case SDL_JOYSTICK_POWER_LOW: p.wireless = true; p.battery = 20; break;
+      case SDL_JOYSTICK_POWER_MEDIUM: p.wireless = true; p.battery = 60; break;
+      case SDL_JOYSTICK_POWER_FULL: p.wireless = true; p.battery = 100; break;
+      default: break;
+    }
+    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX && b < 32; ++b)
+      if (SDL_GameControllerGetButton(pad, static_cast<SDL_GameControllerButton>(b))) p.buttons |= 1u << b;
+    auto axis = [pad = pad](SDL_GameControllerAxis a) { return SDL_GameControllerGetAxis(pad, a) / 32767.f; };
+    p.lx = axis(SDL_CONTROLLER_AXIS_LEFTX);
+    p.ly = axis(SDL_CONTROLLER_AXIS_LEFTY);
+    p.rx = axis(SDL_CONTROLLER_AXIS_RIGHTX);
+    p.ry = axis(SDL_CONTROLLER_AXIS_RIGHTY);
+    p.lt = axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    p.rt = axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+bool Input::scriptPad(const std::string& step) {
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+  if (!virtual_) {
+    virtualIndex_ = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+    if (virtualIndex_ < 0 || !(virtual_ = SDL_JoystickOpen(virtualIndex_))) {
+      logf("virtual controller: %s", SDL_GetError());
+      return false;
+    }
+    SDL_JoystickSetVirtualAxis(virtual_, SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);  // raw triggers rest at the bottom
+    SDL_JoystickSetVirtualAxis(virtual_, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, -32768);
+  }
+  if (step == "unplug") {
+    SDL_JoystickClose(virtual_);
+    virtual_ = nullptr;
+    return SDL_JoystickDetachVirtual(virtualIndex_) == 0;
+  }
+  if (const size_t eq = step.find('='); eq != std::string::npos) {
+    const SDL_GameControllerAxis ax = SDL_GameControllerGetAxisFromString(step.substr(0, eq).c_str());
+    if (ax == SDL_CONTROLLER_AXIS_INVALID) return false;
+    double v = std::atof(step.c_str() + eq + 1);
+    if (ax == SDL_CONTROLLER_AXIS_TRIGGERLEFT || ax == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) v = v * 2 - 1;
+    return SDL_JoystickSetVirtualAxis(virtual_, ax, static_cast<Sint16>(std::max(-1.0, std::min(1.0, v)) * 32767)) == 0;
+  }
+  if (step.size() < 2 || (step[0] != '+' && step[0] != '-')) return step == "plug";
+  const SDL_GameControllerButton b = SDL_GameControllerGetButtonFromString(step.c_str() + 1);
+  return b != SDL_CONTROLLER_BUTTON_INVALID && SDL_JoystickSetVirtualButton(virtual_, b, step[0] == '+') == 0;
+#else
+  (void)step;
+  return false;
+#endif
 }
 
 void Input::press(Action a, double now) {
@@ -168,6 +223,16 @@ void Input::setDir(int idx, bool down, double now) {
     press(static_cast<Action>(idx), now);
   } else if (!down) {
     h.down = false;
+  }
+}
+
+// One press per pull: the axis reports many values on the way down.
+void Input::trigger(int i, float v, Action a, double now) {
+  if (v > 0.6f && !trigDown_[i]) {
+    trigDown_[i] = true;
+    press(a, now);
+  } else if (v < 0.4f) {
+    trigDown_[i] = false;
   }
 }
 
@@ -193,7 +258,9 @@ bool Input::handle(const SDL_Event& e) {
         case SDL_CONTROLLER_BUTTON_Y: press(Action::Y, now); break;
         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: press(Action::LB, now); break;
         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: press(Action::RB, now); break;
-        case SDL_CONTROLLER_BUTTON_GUIDE: press(Action::Home, now); break;
+        case SDL_CONTROLLER_BUTTON_GUIDE:
+          if (!guideReserved_) press(Action::Home, now);
+          break;
         case SDL_CONTROLLER_BUTTON_START:
           startDown_ = true;
           chordStart_ = now;
@@ -232,8 +299,8 @@ bool Input::handle(const SDL_Event& e) {
       float v = e.caxis.value / 32767.f;
       if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) axisX_ = v;
       else if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) axisY_ = v;
-      else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT && v > 0.6f) press(Action::LB, now);
-      else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT && v > 0.6f) press(Action::RB, now);
+      else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) trigger(0, v, Action::LB, now);
+      else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) trigger(1, v, Action::RB, now);
       return true;
     }
 
@@ -265,8 +332,37 @@ bool Input::handle(const SDL_Event& e) {
   }
 }
 
+// SDL has each controller's /dev/input/event* open; grabbing that same descriptor makes us its only reader.
+// (Controllers SDL drives through hidraw instead can't be grabbed. The console image gives no access to those.)
+void Input::applyExclusive() {
+#if defined(__linux__) && SDL_VERSION_ATLEAST(2, 24, 0)
+  if (wantExclusive_ == exclusive_) return;
+  for (auto& [id, pad] : pads_)
+    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; ++b)
+      if (SDL_GameControllerGetButton(pad, static_cast<SDL_GameControllerButton>(b))) return;
+  std::vector<std::string> paths;
+  for (auto& [id, pad] : pads_)
+    if (const char* p = SDL_GameControllerPath(pad)) paths.push_back(p);
+  int grabbed = 0;
+  if (DIR* d = opendir("/proc/self/fd")) {
+    while (dirent* e = readdir(d)) {
+      char target[256];
+      const ssize_t n = readlinkat(dirfd(d), e->d_name, target, sizeof target - 1);
+      if (n <= 0) continue;
+      target[n] = 0;
+      for (auto& p : paths)
+        if (p == target && ioctl(std::atoi(e->d_name), EVIOCGRAB, wantExclusive_ ? 1 : 0) == 0) ++grabbed;
+    }
+    closedir(d);
+  }
+  exclusive_ = wantExclusive_;
+  logf("controllers %s (%d)", exclusive_ ? "held for the menu" : "shared with the game again", grabbed);
+#endif
+}
+
 void Input::update(double now) {
   now_ = now;
+  applyExclusive();
   if (bgHome_.exchange(0) > 0 && bgArmed_) press(Action::Home, now);
   // Left stick -> directions, with hysteresis (on at 0.55, off at 0.35) so a
   // wobble around the threshold doesn't double-fire. A stick direction shares
@@ -310,6 +406,8 @@ bool Input::poll(Action& out) {
 }
 
 void Input::tick(float strength, int ms) {
+  if (onTick) onTick(strength);
+  if (!haptics_) return;
   for (auto& [id, pad] : pads_) {
     Uint16 s = static_cast<Uint16>(std::fmin(1.f, std::fmax(0.f, strength)) * 65535);
     SDL_GameControllerRumble(pad, s, s, static_cast<Uint32>(ms));

@@ -104,7 +104,12 @@ class BrowserAppWebView : public WebView {
   fs::path exe_;
   std::string args_;
 
-  static fs::path findBrowser() {
+  GameProcess proc_;
+};
+
+}  // namespace
+
+  fs::path findBrowser() {
     // Explicit override (also how the tests substitute a fake browser).
     if (const char* o = std::getenv("VOS_BROWSER"); o && *o) return fs::path(o);
     std::vector<std::string> candidates;
@@ -146,11 +151,6 @@ class BrowserAppWebView : public WebView {
       if (fs::exists(c, ec)) return fs::path(c);
     return {};
   }
-
-  GameProcess proc_;
-};
-
-}  // namespace
 
 std::unique_ptr<WebView> createWebView() {
 #ifdef __APPLE__

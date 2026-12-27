@@ -18,9 +18,18 @@ static void usage() {
       "  --fullscreen          force fullscreen\n"
       "  --size WxH            window size when windowed (default 1600x900)\n"
       "  --demo                offline fixture library (no network, fake installs)\n"
-      "  --screen NAME         with --demo: signin | signin-phone | system | wifi | bluetooth | about\n"
-      "  --press a,b,x,right   with --demo: scripted inputs (up down left right a b x y lb rb start)\n"
-      "  --app NAME            open an app straight away, skipping Zonto sign-in (development): jellyfin\n"
+      "  --screen NAME         with --demo: signin | signin-phone | system | wifi | bluetooth | sound | display |\n"
+      "                        storage | controllers | about | achievements | social | profile | store |\n"
+      "                        product | product-buy | game | game-achievements | game-boards |\n"
+      "                        game-notes | game-servers | inbox | downloads | saver | jellyfin[-...] |\n"
+      "                        chiaki[-...] | orbit[-...]\n"
+      "  --press a,b,x,right   scripted inputs, with --demo or --dev: up down left right a b x y lb rb start home,\n"
+      "                        wait:SECS, settle (loading, installs and games are done),\n"
+      "                        type:TEXT (into the on-screen keyboard), shot:FILE.png,\n"
+      "                        pad:+a pad:-a pad:lefttrigger=1 pad:unplug (a pretend controller)\n"
+      "  --dev                 let --press drive a real (non-demo) run, then quit\n"
+      "  --app NAME            open an app straight away, skipping Zonto sign-in (development): jellyfin |\n"
+      "                        chiaki | orbit\n"
       "  --fake-game PATH      with --demo: really run this executable for native launches (overlay testing)\n"
       "  --ui-lint             exit 3 if a key prompt overlaps text, a button or another prompt\n"
       "  --shot FILE.png       render a few frames, save a screenshot, exit\n"
@@ -51,6 +60,7 @@ int main(int argc, char** argv) {
     else if (a == "--windowed") o.windowed = true;
     else if (a == "--fullscreen") o.fullscreen = true;
     else if (a == "--demo") o.demo = true;
+    else if (a == "--dev") o.dev = true;
     else if (a == "--ui-lint") o.lint = true;
     else if (a == "--screen") o.screen = next();
     else if (a == "--app") o.app = next();
@@ -67,7 +77,21 @@ int main(int argc, char** argv) {
         size_t c = v.find(',', p);
         std::string tok = v.substr(p, c == std::string::npos ? std::string::npos : c - p);
         Action act;
-        if (parseAction(tok, act)) o.script.push_back(act);
+        ScriptStep st;
+        const size_t colon = tok.find(':');
+        const std::string arg = colon == std::string::npos ? "" : tok.substr(colon + 1);
+        const std::string word = tok.substr(0, colon);
+        if (parseAction(tok, act)) st.action = act;
+        else if (word == "wait") { st.kind = ScriptStep::Wait; st.secs = std::atof(arg.c_str()); }
+        else if (word == "settle") st.kind = ScriptStep::Settle;
+        else if (word == "type") { st.kind = ScriptStep::Type; st.text = arg; }
+        else if (word == "pad") { st.kind = ScriptStep::Pad; st.text = arg; }
+        else if (word == "shot") { st.kind = ScriptStep::Shot; st.text = arg; }
+        else {
+          std::fprintf(stderr, "--press: unknown step '%s'\n", tok.c_str());
+          return 2;
+        }
+        o.script.push_back(st);
         if (c == std::string::npos) break;
         p = c + 1;
       }

@@ -1,5 +1,5 @@
-// Native system settings: Wi-Fi, Bluetooth and About/power. Drawn with SDL like
-// the Zonto pages, driven entirely by a controller, and backed by NetCtl.
+// Native system settings: networks, sound, display, storage, controllers and power. Drawn with
+// SDL like the Zonto pages, driven entirely by a controller, and backed by NetCtl and SysCtl.
 #pragma once
 
 #include <functional>
@@ -10,11 +10,19 @@
 #include "gfx.hpp"
 #include "input.hpp"
 #include "netctl.hpp"
+#include "sysctl.hpp"
 #include "util.hpp"
+#include "widgets.hpp"
 
 namespace vos {
 
-enum class SysTab { Wifi = 0, Bluetooth = 1, About = 2 };
+enum class SysTab { Wifi = 0, Bluetooth, Sound, Display, Storage, Controllers, About };
+
+// An installed game as the Storage tab lists it.
+struct StoredGame {
+  std::string slug, name, version;
+  fs::path dir;
+};
 
 class SystemPages {
  public:
@@ -26,14 +34,20 @@ class SystemPages {
                        std::function<void()> onOk)> confirm;
     std::function<void()> tick;
     std::function<void()> wifiConnected;  // a join just succeeded
-    std::function<int()> padCount;  // controllers SDL can currently see
-    std::function<void()> quit;     // leave Volcano OS
+    ui::ShowMenu menu;
+    std::function<std::vector<Input::PadInfo>()> pads;  // controllers SDL can currently see
+    std::function<void()> prefsChanged;                 // apply and save prefs()
+    std::function<void()> soundTest;                    // play an interface sound at the current volume
+    std::function<std::vector<StoredGame>()> storedGames;
+    std::function<void(const std::string& slug)> uninstall;  // confirmed already
+    std::function<void()> resetConsole;                      // confirmed already
+    std::function<void()> quit;                              // leave Volcano OS
   };
 
-  SystemPages(Gfx& g, NetCtl& net, Pool& pool, MainQueue& main, Hooks hooks)
-      : g_(g), net_(net), pool_(pool), main_(main), h_(std::move(hooks)) {}
+  SystemPages(Gfx& g, NetCtl& net, SysCtl& sys, Pool& pool, MainQueue& main, Hooks hooks)
+      : g_(g), net_(net), sys_(sys), pool_(pool), main_(main), h_(std::move(hooks)) {}
 
-  static constexpr int kTabs = 3;
+  static constexpr int kTabs = 7;
   static const char* label(int i);
 
   void open(SysTab t);
@@ -66,7 +80,27 @@ class SystemPages {
   bool handleBt(Action a);
   void drawBt(double now, PadStyle st);
 
+  // ---- option lists: Sound, Display, Storage (settings_tabs.cpp) ----
+  std::vector<ui::Option> options();
+  std::vector<ui::Option> soundOptions();
+  std::vector<ui::Option> displayOptions();
+  std::vector<ui::Option> storageOptions();
+  bool handleOptions(Action a);
+  void drawOptions(double now);
+  void refreshAudio();
+  void applyVolume();
+  void refreshStorage();
+  float drawStorageHead(float y);
+  void pickTimezone();
+  void pickCity(const std::string& region);
+
+  bool handlePads(Action a);
+  void drawPads(double now);
+
   // ---- About ----
+  void forgetWifi(const WifiNet& n);
+  void forgetBt(const BtDevice& d);
+  void btAction(const BtDevice& d);
   void refreshStatus();
   bool handleAbout(Action a);
   void drawAbout(double now, PadStyle st);
@@ -78,6 +112,7 @@ class SystemPages {
 
   Gfx& g_;
   NetCtl& net_;
+  SysCtl& sys_;
   Pool& pool_;
   MainQueue& main_;
   Hooks h_;
@@ -103,7 +138,24 @@ class SystemPages {
   bool btPoll_ = false, btScanning_ = false;
   double lastBtPoll_ = 0, lastBtScan_ = 0;
 
+  // Option lists
+  int oSel_ = 0;
+  AudioState audio_;
+  bool audioLoaded_ = false, audioPoll_ = false;
+  double lastAudio_ = 0;
+  bool volBusy_ = false, volDirty_ = false;
+  std::string tz_;
+  std::vector<std::string> zones_;
+  std::vector<std::pair<StoredGame, uint64_t>> stored_;
+  bool storageLoaded_ = false, storageBusy_ = false;
+  uint64_t diskFree_ = 0, diskTotal_ = 0;
+
+  // Controller test: every press is shown instead of acted on until Back is held.
+  bool padTest_ = false;
+  double padExit_ = 0;
+
   // About state
+  SysStats stats_;
   int aSel_ = 0;
   double lastStatus_ = 0;
 };

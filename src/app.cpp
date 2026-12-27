@@ -9,7 +9,10 @@
 #include <cstdlib>
 
 #include "http.hpp"
+#include "cmd.hpp"
+#include "ext_apps.hpp"
 #include "jellyfin_app.hpp"
+#include "packages.hpp"
 #include "json.hpp"
 #include "tokenstore.hpp"
 #include "widgets.hpp"
@@ -49,20 +52,27 @@ App::~App() = default;
 // ---- lifecycle ----------------------------------------------------------------
 
 void App::loadSettings() {
-  std::string text;
-  if (readFile(dataDir() / "settings.json", text)) {
-    json j = json::parse(text, nullptr, false);
-    if (j.is_object()) fullscreen_ = j.value("fullscreen", true);
-  }
+  if (!opt_.demo) loadPrefs();
+  fullscreen_ = fullscreenPref_ = prefs().fullscreen;
   if (opt_.windowed) fullscreen_ = false;
   if (opt_.fullscreen) fullscreen_ = true;
   if (!opt_.shotPath.empty() && !opt_.fullscreen) fullscreen_ = false;
 }
 
 void App::saveSettings() {
-  if (opt_.demo) return;
-  json j = {{"fullscreen", fullscreen_}};
-  writeFileAtomic(dataDir() / "settings.json", j.dump(2));
+  if (!opt_.demo) savePrefs();
+}
+
+// Settings changed (or were just loaded): make everything that reads a copy follow.
+void App::applyPrefs() {
+  input_.setHaptics(prefs().haptics);
+  // Only when the setting itself changes: --windowed must survive someone moving the volume slider.
+  const bool flipped = prefs().fullscreen != fullscreenPref_;
+  fullscreenPref_ = prefs().fullscreen;
+  if (win_ && flipped && prefs().fullscreen != fullscreen_ && opt_.shotPath.empty()) {
+    fullscreen_ = prefs().fullscreen;
+    SDL_SetWindowFullscreen(win_, fullscreen_ ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+  }
 }
 
 bool App::initWindow() {
@@ -85,8 +95,8 @@ bool App::initWindow() {
 }
 
 void App::setFullscreen(bool on) {
-  fullscreen_ = on;
-  SDL_SetWindowFullscreen(win_, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+  prefs().fullscreen = on;
+  applyPrefs();
   saveSettings();
 }
 
@@ -140,14 +150,21 @@ int App::run() {
   hooks.confirm = [this](const std::string& t, const std::string& m, const std::string& ok, std::function<void()> fn) {
     openConfirm(t, m, ok, std::move(fn));
   };
+  hooks.menu = showMenu();
+  hooks.openGame = [this](const std::string& slug) {
+    hub_->openGame(slug);
+    openHub();
+  };
+  hooks.renamed = [this](const std::string& tag) { player_.gamertag = tag; };
   hooks.unauthorized = [this] {
     signOut();
     signInError_ = "YOUR SIGN-IN EXPIRED. SIGN IN AGAIN.";
   };
   hooks.tick = [this] { input_.tick(0.1f, 12); };
-  pages_ = std::make_unique<Pages>(gfx_, api_, *pool_, main_, std::move(hooks));
+  pages_ = std::make_unique<Pages>(gfx_, api_, *art_, *pool_, main_, std::move(hooks));
   initApps();
   netctl_ = createNetCtl(opt_.demo);
+  sysctl_ = createSysCtl(opt_.demo);
   SystemPages::Hooks sh;
   sh.toast = [this](const std::string& t, Color c) { toast(t, c, 5); };
   sh.text = [this](const std::string& title, const std::string& init, size_t max, std::function<void(const std::string&)> done) {
@@ -164,11 +181,76 @@ int App::run() {
     closeSystem();
     startSignIn();
   };
-  sh.padCount = [this] { return input_.padCount(); };
+  sh.menu = showMenu();
+  sh.pads = [this] { return input_.pads(); };
+  sh.prefsChanged = [this] {
+    applyPrefs();
+    saveSettings();
+  };
+  sh.soundTest = [this] { if (prefs().uiSounds) sfx_.play(Sfx::Accept, prefs().uiVolume); };
+  sh.storedGames = [this] {
+    std::vector<StoredGame> out;
+    for (auto& [slug, version] : installer_->installs()) {
+      const GameEntry* g = gameBySlug(slug);
+      const Installed* in = installer_->installed(slug);
+      if (in) out.push_back({slug, g ? g->name : slug, version, in->root()});
+    }
+    return out;
+  };
+  sh.uninstall = [this](const std::string& slug) {
+    const GameEntry* g = gameBySlug(slug);
+    const std::string name = upper(g ? g->name : slug);
+    if (sess_.slug == slug) return toast("CLOSE " + name + " FIRST", theme::warn);
+    if (!installer_->uninstall(slug)) return toast("COULDN'T UNINSTALL " + name, theme::err);
+    toast(name + " UNINSTALLED", theme::dim);
+    syncDevice();
+    rebuildView();
+  };
+  sh.resetConsole = [this] { resetConsole(); };
   sh.quit = [this] { running_ = false; };
-  sys_ = std::make_unique<SystemPages>(gfx_, *netctl_, *pool_, main_, std::move(sh));
+  sys_ = std::make_unique<SystemPages>(gfx_, *netctl_, *sysctl_, *pool_, main_, std::move(sh));
+  HubPages::Hooks hh;
+  hh.toast = [this](const std::string& t, Color c) { toast(t, c, 5); };
+  hh.text = [this](const std::string& title, const std::string& init, size_t max, std::function<void(const std::string&)> done) {
+    osk_.show(title, init, max, std::move(done));
+    SDL_StartTextInput();
+  };
+  hh.confirm = [this](const std::string& t, const std::string& m, const std::string& ok, std::function<void()> fn) { openConfirm(t, m, ok, std::move(fn)); };
+  hh.menu = showMenu();
+  hh.unauthorized = [this] {
+    signOut();
+    signInError_ = "YOUR SIGN-IN EXPIRED. SIGN IN AGAIN.";
+  };
+  hh.tick = [this] { input_.tick(0.1f, 12); };
+  hh.game = [this](const std::string& slug) { return gameBySlug(slug); };
+  hh.primary = [this](const std::string& slug) -> std::pair<std::string, bool> {
+    const GameEntry* g = gameBySlug(slug);
+    if (!g) return {"Not in your library", false};
+    const Primary p = primaryFor(*g);
+    return {p.label, p.enabled};
+  };
+  hh.runPrimary = [this](const std::string& slug) {
+    if (const GameEntry* g = gameBySlug(slug)) doPrimary(*g);
+  };
+  hh.refreshLibrary = [this] { refreshLibrary(true); };
+  hh.playInvite = [this](const hub::AcceptedInvite& a) { playInvite(a); };
+  hh.joinServer = [this](const std::string& slug, const hub::ServerAddress& a) { joinServer(slug, a); };
+  hh.inboxCount = [this](int n) { inboxCount_ = n; };
+  hh.notifications = [this]() -> const std::vector<Notification>& { return notes_; };
+  hh.updates = [this] { return updates(); };
+  hh.update = [this](const std::string& slug) {
+    if (sess_.slug == slug) return toast("CLOSE IT FIRST", theme::warn);
+    if (const GameEntry* g = gameBySlug(slug)) install(*g);
+  };
+  hub_ = std::make_unique<HubPages>(gfx_, api_, *art_, *installer_, *pool_, main_, std::move(hh));
   bg_.init();
   input_.init();
+  // Interface sounds follow the haptic feedback points: light = moving, firm = chosen.
+  input_.onTick = [this](float strength) {
+    if (!prefs().uiSounds || sess_.kind != SessionKind::None) return;
+    sfx_.play(strength < 0.18f ? Sfx::Move : strength < 0.45f ? Sfx::Accept : Sfx::Success, prefs().uiVolume);
+  };
+  applyPrefs();
   web_ = createWebView();
   web_->setMessageHandler([this](const std::string& json) {
     GameEvent e;
@@ -182,7 +264,13 @@ int App::run() {
     for (auto& g : games_)
       if (g.slug == slug) name = g.name;
     if (ok) {
-      toast(upper(name) + " IS READY TO PLAY", theme::ok);
+      toast(upper(name) + (isAppSlug(slug) ? " IS INSTALLED" : " IS READY TO PLAY"), theme::ok);
+      if (const Installed* in = installer_->installed(slug); in && isAppSlug(slug)) {
+        BuildInfo& b = appLatest_[slug];  // what the install found may be newer than the last check
+        b.version = in->version;
+        for (auto& g : games_)
+          if (g.slug == slug) { g.build.version = in->version; g.hasBuild = true; }
+      }
       input_.tick(0.5f, 80);
       syncDevice();
     } else if (cancelled) {
@@ -227,6 +315,8 @@ int App::run() {
         }
         case SDL_MOUSEMOTION:
           lastMouseMove_ = now;
+          input_.noteActivity(now);
+          saver_ = false;
           if (fullscreen_) SDL_ShowCursor(SDL_ENABLE);
           break;
         case SDL_MOUSEWHEEL:
@@ -251,6 +341,7 @@ int App::run() {
           }
           break;
         case SDL_TEXTINPUT:
+          input_.noteActivity(now);
           if (osk_.isOpen()) osk_.typeText(e.text.text);
           break;
         case SDL_KEYDOWN:
@@ -273,31 +364,48 @@ int App::run() {
     }
     if (fullscreen_ && now - lastMouseMove_ > 2.5) SDL_ShowCursor(SDL_DISABLE);
 
-    // Screenshot-mode scripting: one synthetic input every few frames.
-    if ((opt_.demo || !opt_.app.empty()) && scriptPos_ < opt_.script.size() && frameNo_ > 20 && frameNo_ % 6 == 0) input_.push(opt_.script[scriptPos_++]);
+    runScript(now);
+    // Nobody has touched anything for a while: protect the TV.
+    if (sess_.kind != SessionKind::None) input_.noteActivity(now);
+    const double idleFor = now - std::max(startTime_, input_.lastActivity());
+    if (!saver_ && opt_.shotPath.empty() && prefs().idleMinutes > 0 && idleFor > prefs().idleMinutes * 60.0) {
+      saver_ = true;
+      saverSince_ = now;
+    }
 
     // While a game has the screen, F10 (read straight from the keyboard device) opens the Volcano OS menu.
     input_.setBackgroundHotkey(!opt_.demo && sess_.kind != SessionKind::None && !windowFocused_);
+    input_.setExclusive(overlayWin_ && sess_.kind != SessionKind::None && (panel_ || osk_.isOpen()));
     input_.update(now);
     Action a;
     while (input_.poll(a)) handleAction(a);
     main_.drain();
     pollSession(now);
+    pollInbox(now);
     if (screen_ == Screen::App && activeApp_ && sess_.kind == SessionKind::None) activeApp_->tick(now);
 
+    if (!opt_.shotPath.empty()) {
+      // Off-screen, so the picture is exactly --size whatever the window or display did to it.
+      if (!shotTex_) shotTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, opt_.width, opt_.height);
+      SDL_SetRenderTarget(ren_, shotTex_);
+    }
+    const bool last_ = !opt_.shotPath.empty() && static_cast<int>(frameNo_) + 1 >= opt_.shotFrame;
+    gfx_.lintStrict(last_);
     frame(now, dt);
     ++frameNo_;
-
-    if (!opt_.shotPath.empty() && !shotTaken_ && static_cast<int>(frameNo_) >= opt_.shotFrame) {
-      saveShot();
-      shotTaken_ = true;
+    if (last_) {
+      if (!saveShot(opt_.shotPath)) exitCode_ = 4;
       running_ = false;
     }
+    if (!opt_.shotPath.empty()) SDL_Delay(12);  // nothing paces us off-screen, and animations run on real time
     // A running game doesn't need us at 60 fps.
     if (sess_.kind != SessionKind::None) SDL_Delay((panel_ || !gameToasts_.empty()) ? 30 : 90);
   }
 
   // ---- teardown ----------------------------------------------------------------
+  sfx_.shutdown();
+  SDL_SetRenderTarget(ren_, nullptr);
+  if (shotTex_) SDL_DestroyTexture(shotTex_);
   signin_.cancel();
   device_.cancel();
   if (qrTex_) SDL_DestroyTexture(qrTex_);
@@ -308,15 +416,17 @@ int App::run() {
   if (sess_.kind != SessionKind::None && api_.hasToken() && !opt_.demo) {
     api_.presence(std::nullopt);  // don't leave "now playing" behind
   }
-  installer_.reset();
+  // Background jobs use everything below, so they have to be over before any of it goes away.
   netctlShutdown();  // cancel any scan/connect so the pool can drain
+  pool_.reset();
+  hub_.reset();
+  installer_.reset();
   sys_.reset();
   pages_.reset();
   shutdownOverlay();
   art_.reset();
   gfx_.shutdown();
   input_.shutdown();
-  pool_.reset();
   if (ren_) SDL_DestroyRenderer(ren_);
   if (win_) SDL_DestroyWindow(win_);
   IMG_Quit();
@@ -327,19 +437,80 @@ int App::run() {
     logf("UI LINT: %d violation(s)", gfx_.lintViolations());
     return 3;
   }
-  return 0;
+  return exitCode_;
 }
 
-void App::saveShot() {
+// Reads the current render target before anything else is drawn. False if there was nothing to see.
+bool App::saveShot(const std::string& path) {
   int w = 0, h = 0;
-  SDL_GetRendererOutputSize(ren_, &w, &h);
+  if (SDL_Texture* t = SDL_GetRenderTarget(ren_)) SDL_QueryTexture(t, nullptr, nullptr, &w, &h);
+  else SDL_GetRendererOutputSize(ren_, &w, &h);
   SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
-  if (!s) return;
-  if (SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ARGB8888, s->pixels, s->pitch) == 0) {
-    if (IMG_SavePNG(s, opt_.shotPath.c_str()) == 0) logf("screenshot written: %s (%dx%d)", opt_.shotPath.c_str(), w, h);
-    else logf("screenshot failed: %s", IMG_GetError());
+  if (!s) return false;
+  bool ok = SDL_RenderReadPixels(ren_, nullptr, SDL_PIXELFORMAT_ARGB8888, s->pixels, s->pitch) == 0;
+  if (!ok) logf("screenshot failed: %s", SDL_GetError());
+  if (ok) {
+    bool blank = true;
+    const Uint32 first = *static_cast<Uint32*>(s->pixels) | 0xff000000u;
+    for (int y = 0; y < h; ++y) {
+      Uint32* row = reinterpret_cast<Uint32*>(static_cast<Uint8*>(s->pixels) + y * s->pitch);
+      for (int x = 0; x < w; ++x) {
+        row[x] |= 0xff000000u;
+        blank = blank && row[x] == first;
+      }
+    }
+    ok = IMG_SavePNG(s, path.c_str()) == 0;
+    if (!ok) logf("screenshot failed: %s", IMG_GetError());
+    else if (blank) { logf("screenshot %s is blank", path.c_str()); ok = false; }
+    else logf("screenshot written: %s (%dx%d)", path.c_str(), w, h);
   }
   SDL_FreeSurface(s);
+  return ok;
+}
+
+void App::runScript(double now) {
+  if (!(opt_.demo || opt_.dev || !opt_.app.empty()) || scriptPos_ >= opt_.script.size() || frameNo_ <= 20) return;
+  const ScriptStep& st = opt_.script[scriptPos_];
+  if (scriptAt_ == 0) scriptAt_ = now;
+  switch (st.kind) {
+    case ScriptStep::Press:
+      if (frameNo_ % 6 != 0) return;
+      input_.noteActivity(now);
+      input_.push(st.action);
+      break;
+    case ScriptStep::Wait:
+      if (now - scriptAt_ < st.secs) return;
+      break;
+    case ScriptStep::Settle:  // nothing loading, installing or playing (or 60 s went by)
+      if (now - scriptAt_ < 0.7) return;
+      if ((screen_ == Screen::Boot || signInBusy_ || loadingLibrary_ || launching_ || sess_.kind != SessionKind::None || !installer_->jobs().empty()) && now - scriptAt_ < 60) return;
+      break;
+    case ScriptStep::Type:
+      if (osk_.isOpen()) {
+        osk_.typeText(st.text);
+        osk_.submit();
+        SDL_StopTextInput();
+      } else {
+        logf("script: nothing to type into");
+      }
+      break;
+    case ScriptStep::Pad:
+      if (frameNo_ % 6 != 0) return;
+      if (!input_.scriptPad(st.text)) logf("script: controller step '%s' failed", st.text.c_str());
+      break;
+    case ScriptStep::Shot:
+      if (opt_.shotPath.empty()) {
+        if (!shotTex_) shotTex_ = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, opt_.width, opt_.height);
+        SDL_SetRenderTarget(ren_, shotTex_);
+        frame(now, 0.016f);
+        saveShot(st.text);
+        SDL_SetRenderTarget(ren_, nullptr);
+      }
+      break;
+  }
+  ++scriptPos_;
+  scriptAt_ = 0;
+  if (scriptPos_ == opt_.script.size() && opt_.dev) running_ = false;
 }
 
 // ---- account ------------------------------------------------------------------
@@ -351,6 +522,7 @@ void App::boot() {
     screen_ = (opt_.screen == "signin" || opt_.screen == "signin-phone") ? Screen::SignIn : Screen::Home;
     if (opt_.screen == "signin-phone") startSignIn();  // demo: fixture code, no network
     pages_->loadDemo();
+    hub_->loadDemo();
     if (opt_.screen == "system") openSystemMenu();
     if (opt_.screen == "achievements") openPage(PageTab::Achievements);
     if (opt_.screen == "social") openPage(PageTab::Social);
@@ -358,10 +530,55 @@ void App::boot() {
     if (opt_.screen == "wifi") openSystem(SysTab::Wifi);
     if (opt_.screen == "bluetooth") openSystem(SysTab::Bluetooth);
     if (opt_.screen == "about") openSystem(SysTab::About);
+    if (opt_.screen == "sound") openSystem(SysTab::Sound);
+    if (opt_.screen == "display") openSystem(SysTab::Display);
+    if (opt_.screen == "storage") openSystem(SysTab::Storage);
+    if (opt_.screen == "controllers") openSystem(SysTab::Controllers);
+    if (opt_.screen == "saver") {
+      saver_ = true;
+      saverSince_ = nowSeconds() - 5;
+    }
+    if (opt_.screen == "panel") {  // the in-game menu, drawn in the launcher because no game is running
+      sess_.kind = SessionKind::Native;
+      sess_.slug = "carve-the-fate";
+      sess_.name = "Carve The Fate";
+      sess_.start = nowSeconds() - 754;
+      panelDemo_ = true;
+      openPanel();
+    }
+    for (const char* n : {"game", "game-achievements", "game-boards", "game-notes", "game-servers", "store", "product", "product-buy", "inbox", "downloads"})
+      if (opt_.screen == n) {
+        hub_->demoScreen(n);
+        openHub();
+      }
     if (opt_.screen.rfind("jellyfin", 0) == 0) {  // jellyfin | jellyfin-setup | jellyfin-code
       if (AppModule* a = appFor("app:jellyfin")) {
         openApp(a);
         a->demoScreen(opt_.screen.size() > 9 ? opt_.screen.substr(9) : "");
+      }
+    }
+    for (const char* id : {"chiaki", "orbit"}) {  // ID | ID-problem | ID-tile | ID-menu | ID-panel
+      const std::string n = id, slug = "app:" + n;
+      if (opt_.screen.rfind(n, 0) != 0) continue;
+      const std::string what = opt_.screen.size() > n.size() + 1 ? opt_.screen.substr(n.size() + 1) : "";
+      const GameEntry* g = gameBySlug(slug);
+      AppModule* a = appFor(slug);
+      if (!a || !g) continue;
+      if (what == "tile" || what == "menu") {
+        selectSlug(slug);
+        if (what == "menu") openAppMenu(*g);
+      } else if (what == "panel") {
+        sess_.kind = SessionKind::App;
+        sess_.slug = slug;
+        sess_.name = g->name;
+        sess_.start = nowSeconds() - 754;
+        sessionApp_ = a;
+        panelDemo_ = true;
+        openPanel();
+      } else {
+        activeApp_ = a;
+        screen_ = Screen::App;
+        a->demoScreen(what);
       }
     }
     return;
@@ -400,6 +617,7 @@ void App::resolveAccount() {
           screenSince_ = nowSeconds();
           loadCachedLibrary();
           refreshLibrary(true);
+          lastInvitePoll_ = 0;
         } else if (r.unauthorized()) {
           tokenstore::clear();
           api_.setToken("");
@@ -469,6 +687,11 @@ void App::signOut() {
   games_.clear();
   view_.clear();
   if (pages_) pages_->reset();
+  if (hub_) hub_->reset();
+  notes_.clear();
+  joinEnv_.clear();
+  menu_ = Menu{};
+  cc_.open = false;
   osk_.cancel();
   player_ = {};
   screen_ = Screen::SignIn;
@@ -505,6 +728,7 @@ void App::refreshLibrary(bool quiet) {
           offline_ = false;
           writeFileAtomic(dataDir() / "library.json", r.second);
           applyLibrary(std::move(res.value));
+          checkAppUpdates(false);
           if (!quiet) toast("LIBRARY UP TO DATE", theme::dim, 2.5);
         } else if (res.unauthorized()) {
           signOut();
@@ -521,8 +745,10 @@ void App::refreshLibrary(bool quiet) {
 void App::applyLibrary(std::vector<GameEntry> g) {
   std::string keep;
   if (const GameEntry* s = selected()) keep = s->slug;
-  // Recently played first, then never-played alphabetically.
+  // Pinned first, then recently played, then never-played alphabetically.
   std::stable_sort(g.begin(), g.end(), [](const GameEntry& a, const GameEntry& b) {
+    const bool pa = prefs().isPinned(a.slug), pb = prefs().isPinned(b.slug);
+    if (pa != pb) return pa;
     if (a.lastPlayedAt != b.lastPlayedAt) return a.lastPlayedAt > b.lastPlayedAt;
     return upper(a.name) < upper(b.name);
   });
@@ -554,6 +780,24 @@ void App::rebuildView() {
       if (games_[view_[i]].slug == keep) sel_ = static_cast<int>(i);
 }
 
+const GameEntry* App::gameBySlug(const std::string& slug) const {
+  for (auto& g : games_)
+    if (g.slug == slug) return &g;
+  return nullptr;
+}
+
+std::vector<const GameEntry*> App::updates() const {
+  std::vector<const GameEntry*> out;
+  for (auto& g : games_)
+    if (const Installed* i = installer_->installed(g.slug); i && newer(g, *i)) out.push_back(&g);
+  return out;
+}
+
+void App::selectSlug(const std::string& slug) {
+  for (size_t i = 0; i < view_.size(); ++i)
+    if (games_[static_cast<size_t>(view_[i])].slug == slug) sel_ = static_cast<int>(i);
+}
+
 const GameEntry* App::selected() const {
   if (view_.empty() || sel_ < 0 || sel_ >= static_cast<int>(view_.size())) return nullptr;
   return &games_[view_[sel_]];
@@ -581,7 +825,8 @@ void App::syncDevice() {
   }
   auto [platform, arch] = buildTarget();
   json installs = json::array();
-  for (auto& [slug, version] : installer_->installs()) installs.push_back({{"slug", slug}, {"version", version}});
+  for (auto& [slug, version] : installer_->installs())
+    if (!isAppSlug(slug)) installs.push_back({{"slug", slug}, {"version", version}});  // apps aren't Zonto's business
   json body = {{"deviceKey", key}, {"name", hostName()}, {"platform", platform},
                {"arch", arch},     {"launcherVersion", VOS_VERSION}, {"installs", installs}};
   pool_->submit([this, b = body.dump()] {
@@ -673,6 +918,13 @@ void App::loadDemo() {
 void App::toast(const std::string& text, Color c, double secs) {
   double now = nowSeconds();
   toasts_.push_back({text, c, now, now + secs});
+  auto is = [&](const Color& k) { return c.r == k.r && c.g == k.g && c.b == k.b; };
+  const bool good = is(theme::ok), wrong = is(theme::err) || is(theme::warn);
+  if (good || wrong) {  // worth finding again in the inbox; "Welcome back" isn't
+    notes_.push_back({text, c, now});
+    if (notes_.size() > 30) notes_.erase(notes_.begin());
+    if (prefs().uiSounds && sess_.kind == SessionKind::None) sfx_.play(good ? Sfx::Notify : Sfx::Deny, prefs().uiVolume);
+  }
   if (toasts_.size() > 3) toasts_.pop_front();
 }
 
@@ -680,12 +932,20 @@ void App::toast(const std::string& text, Color c, double secs) {
 
 App::Primary App::primaryFor(const GameEntry& g) const {
   if (sess_.kind != SessionKind::None && sess_.slug == g.slug) return {Kind::Running, "NOW PLAYING", false};
-  if (isAppSlug(g.slug)) return {Kind::OpenApp, "Open", true};
+  if (isAppSlug(g.slug)) {
+    const AppModule* app = appFor(g.slug);
+    const AppModule::Package* p = app ? app->package() : nullptr;
+    if (!p) return {Kind::OpenApp, "Open", true};
+    if (auto j = installer_->job(g.slug); j && j->active()) return {Kind::Installing, "INSTALLING", false};
+    if (installer_->installed(g.slug)) return {Kind::OpenApp, "Open", true};  // an update never gets in the way: it's in the menu
+    if (!p->unsupported.empty() && !opt_.demo) return {Kind::Unavailable, "NOT AVAILABLE HERE", false};
+    return {Kind::Install, "INSTALL", !offline_};
+  }
   if (auto j = installer_->job(g.slug); j && j->active()) return {Kind::Installing, "INSTALLING", false};
   const Installed* inst = installer_->installed(g.slug);
   if (g.hasBuild) {
     if (!inst) return {Kind::Install, "INSTALL", !offline_};
-    if (inst->version != g.build.version && !offline_) return {Kind::Update, "UPDATE", true};
+    if (newer(g, *inst) && !offline_) return {Kind::Update, "UPDATE", true};
     return {Kind::Play, "PLAY", true};
   }
   if (inst) return {Kind::Play, "PLAY", true};
@@ -697,7 +957,8 @@ void App::doPrimary(const GameEntry& g) {
   if (launching_) return;
   Primary p = primaryFor(g);
   if (!p.enabled) {
-    if (p.kind == Kind::Unavailable) toast("NO BUILD OF " + upper(g.name) + " FOR THIS DEVICE YET", theme::warn);
+    if (const AppModule* app = appFor(g.slug); app && p.kind == Kind::Unavailable) toast(upper(app->package()->unsupported), theme::warn);
+    else if (p.kind == Kind::Unavailable) toast("NO BUILD OF " + upper(g.name) + " FOR THIS DEVICE YET", theme::warn);
     else if (offline_) toast("YOU'RE OFFLINE", theme::warn);
     input_.tick(0.15f, 20);
     return;
@@ -717,7 +978,8 @@ void App::doPrimary(const GameEntry& g) {
 }
 
 void App::install(const GameEntry& g) {
-  if (!installer_->start(g.slug, g.name, g.build)) return;
+  const AppModule* app = appFor(g.slug);
+  if (!installer_->start(g.slug, g.name, g.build, app && app->package() ? app->package()->source : InstallSource{})) return;
   toast((installer_->installed(g.slug) ? "UPDATING " : "INSTALLING ") + upper(g.name), theme::ember, 3);
 }
 
@@ -743,6 +1005,15 @@ void App::launchNative(const GameEntry& g) {
   } else {
     bridge_.reset();
   }
+  if (auto it = joinEnv_.find(g.slug); it != joinEnv_.end()) {  // see playInvite / joinServer
+    if (nowSeconds() < it->second.first) env.insert(env.end(), it->second.second.begin(), it->second.second.end());
+    joinEnv_.erase(it);
+  }
+  // The console image has a libEGL that gets Godot games past a gap in the current driver (egl.c there).
+  if (const char* libs = std::getenv("VOS_GAME_LIB_PATH"); libs && *libs) {
+    const char* have = std::getenv("LD_LIBRARY_PATH");
+    env.push_back({"LD_LIBRARY_PATH", have && *have ? std::string(libs) + ":" + have : std::string(libs)});
+  }
   std::string err;
   fs::path log = dataDir() / "logs" / (slugify(g.slug) + ".log");
   fs::path exe = opt_.demo ? fs::path(opt_.fakeGame) : inst->executable();
@@ -764,7 +1035,34 @@ void App::launchNative(const GameEntry& g) {
   });
 }
 
-void App::launchWeb(const GameEntry& g) {
+// The lobby code goes to web games on their URL (the Hub's convention) and to native ones in the
+// environment (docs/GAME-BRIDGE.md). Installing first is fine: the code is kept for an hour.
+void App::playInvite(const hub::AcceptedInvite& a) {
+  const GameEntry* g = gameBySlug(a.slug);
+  const std::string name = upper(a.game.empty() ? a.slug : a.game);
+  if (!g) return toast(name + " ISN'T IN YOUR LIBRARY YET", theme::warn, 7);
+  if (sess_.kind != SessionKind::None) return toast("FINISH YOUR CURRENT SESSION FIRST", theme::warn);
+  if (!a.launchUrl.empty()) return launchWeb(*g, a.launchUrl);
+  joinEnv_[a.slug] = {nowSeconds() + 3600, {{"ZONTO_LOBBY", a.code}}};
+  if (installer_->installed(a.slug)) return launchNative(*g);
+  if (g->hasBuild) {
+    doPrimary(*g);
+    toast("INSTALLING " + name + ". START IT TO JOIN YOUR FRIEND.", theme::ember, 8);
+  } else {
+    toast("LOBBY CODE FOR " + name + ": " + a.code, theme::ok, 12);
+  }
+}
+
+void App::joinServer(const std::string& slug, const hub::ServerAddress& a) {
+  const GameEntry* g = gameBySlug(slug);
+  if (!g) return toast("THAT GAME ISN'T IN YOUR LIBRARY", theme::warn);
+  if (sess_.kind != SessionKind::None) return toast("FINISH YOUR CURRENT SESSION FIRST", theme::warn);
+  if (!installer_->installed(slug)) return toast("INSTALL " + upper(g->name) + " TO JOIN ITS SERVERS", theme::warn, 6);
+  joinEnv_[slug] = {nowSeconds() + 60, {{"ZONTO_SERVER_ADDRESS", a.address}, {"ZONTO_SERVER_PORT", std::to_string(a.port)}}};
+  launchNative(*g);
+}
+
+void App::launchWeb(const GameEntry& g, const std::string& ticketedUrl) {
   if (opt_.demo) {
     toast("DEMO: WOULD OPEN " + upper(g.name) + " IN THE BROWSER RENDERER", theme::ok);
     return;
@@ -777,7 +1075,14 @@ void App::launchWeb(const GameEntry& g) {
   lastLaunchAt_ = nowSeconds();
   launching_ = true;
   pool_->run<Result<LaunchInfo>>(
-      main_, [this, slug = g.slug] { return api_.recordLaunch(slug); },
+      main_,
+      [this, slug = g.slug, ticketedUrl] {
+        if (ticketedUrl.empty()) return api_.recordLaunch(slug);
+        Result<LaunchInfo> ready;
+        ready.ok = true;
+        ready.value.launchUrl = ticketedUrl;
+        return ready;
+      },
       [this, g](Result<LaunchInfo> r) {
         launching_ = false;
         if (!r.ok) {
@@ -797,7 +1102,13 @@ void App::launchWeb(const GameEntry& g) {
 }
 
 void App::pollSession(double now) {
-  if (sess_.kind == SessionKind::None) return;
+  if (sess_.kind == SessionKind::None || panelDemo_) return;
+  if (stopAsked_ && proc_.running() && now - stopAskedAt_ > 5) {
+    logf("%s ignored the request to close; killing it", sess_.name.c_str());
+    proc_.forceKill();
+    stopAskedAt_ = now;
+  }
+  typeIntoSession(now);
   if (sess_.kind == SessionKind::Native || sess_.kind == SessionKind::App) {
     int code = 0;
     if (proc_.poll(code)) {
@@ -821,15 +1132,19 @@ void App::pollSession(double now) {
     sess_.lastBeat = now;
     pool_->submit([this, slug = sess_.slug] { api_.presence(slug); });
   }
-  pollInvites(now);
 }
 
 void App::endSession(bool crashed, int code) {
   Session s = sess_;
   sess_ = Session{};
+  ++sessionNo_;
   logf("session ended: %s (crashed=%d code=%d)", s.slug.c_str(), crashed ? 1 : 0, code);
+  input_.setGuideReserved(false);
+  typeText_.clear();
+  if (osk_.isOpen()) osk_.cancel();  // it was for the app that has just gone
   // The presses that closed the game (or were meant for it a moment ago) must not land on the shelf.
   inputGraceUntil_ = nowSeconds() + 1.2;
+  sfx_.suspend(false);
   bridge_.reset();
   closePanel();
   gameToasts_.clear();
@@ -854,7 +1169,7 @@ void App::endSession(bool crashed, int code) {
   if (s.kind == SessionKind::Native && minutes >= 1)
     for (auto& g : games_)
       if (g.slug == s.slug && !g.selfReportsPlaytime) g.minutesPlayed += minutes;
-  if (crashed) toast(upper(s.name) + " EXITED WITH CODE " + std::to_string(code), theme::warn, 6);
+  if (crashed && !stopAsked_) toast(upper(s.name) + " EXITED WITH CODE " + std::to_string(code), theme::warn, 6);
   else toast("WELCOME BACK. " + std::to_string(std::max(0, minutes)) + " MIN PLAYED", theme::dim, 3);
   input_.tick(0.3f, 50);
 }
@@ -862,16 +1177,25 @@ void App::endSession(bool crashed, int code) {
 // ---- input --------------------------------------------------------------------------
 
 void App::handleAction(Action a) {
-  if (!opt_.demo) {  // (demo/screenshot runs have no real window focus to speak of)
+  if (!opt_.demo && !opt_.dev) {  // (demo/screenshot runs have no real window focus to speak of)
     // Another window (a game, the browser) has the screen: those presses are for it. The one
     // exception is Home while a session runs, which is how the player gets back to us.
     if (!windowFocused_ && sess_.kind != SessionKind::App && !(sess_.kind != SessionKind::None && a == Action::Home)) return;
     if (a != Action::Home && nowSeconds() < inputGraceUntil_) return;
   }
+  if (saver_) {  // the press that wakes the screen does nothing else
+    saver_ = false;
+    return;
+  }
+  if (a == Action::Back && prefs().uiSounds && sess_.kind == SessionKind::None && (menu_.open || cc_.open || osk_.isOpen() || screen_ != Screen::Home))
+    sfx_.play(Sfx::Back, prefs().uiVolume);
   // The on-screen keyboard sits above everything else.
   if (osk_.isOpen()) {
     osk_.handle(a);
-    if (!osk_.isOpen()) SDL_StopTextInput();
+    if (!osk_.isOpen()) {
+      SDL_StopTextInput();
+      if (sess_.kind != SessionKind::None && !overlayWin_) SDL_MinimizeWindow(win_);
+    }
     return;
   }
   // The control center sits above Home.
@@ -882,6 +1206,7 @@ void App::handleAction(Action a) {
   // Menus own input while open.
   if (menu_.open) {
     int n = static_cast<int>(menu_.items.size());
+    if (n == 0) return closeMenu();
     if (a == Action::Up || a == Action::Down) {
       menu_.sel = (menu_.sel + (a == Action::Down ? 1 : n - 1)) % n;
       input_.tick(0.12f, 15);
@@ -914,6 +1239,8 @@ void App::handleAction(Action a) {
              sess_.kind == SessionKind::WebGame ? "web" : sess_.kind == SessionKind::App ? "app" : "native", overlayWin_ ? "yes" : "no");
         if (!overlayWin_ && sess_.kind == SessionKind::App) {
           toast("Stopping " + sess_.name, theme::dim, 3);  // nothing can be drawn above the player here: Home leaves it
+          stopAsked_ = true;  // so its exit code is not reported as a crash
+          stopAskedAt_ = nowSeconds();
           proc_.terminate();
         } else if (!overlayWin_ && sess_.kind == SessionKind::WebGame) {
           // Nothing can be drawn above a browser window here (we can't raise a window over another
@@ -927,11 +1254,14 @@ void App::handleAction(Action a) {
       }
       return;
     }
-    int n = sess_.kind == SessionKind::Native || sess_.kind == SessionKind::App ? 3 : 2;
+    const int n = static_cast<int>(panelRows().size());
+    panelSel_ = std::min(panelSel_, n - 1);
     if (a == Action::Up || a == Action::Down) {
       panelSel_ = (panelSel_ + (a == Action::Down ? 1 : n - 1)) % n;
       quitArmed_ = false;
       input_.tick(0.1f, 12);
+    } else if ((a == Action::Left || a == Action::Right) && panelRows()[panelSel_] == PanelRow::Volume) {
+      panelVolume(a == Action::Right ? 5 : -5);
     } else if (a == Action::Accept) {
       panelAction();
     } else if (a == Action::Back || a == Action::Home || a == Action::Start) {
@@ -966,6 +1296,13 @@ void App::handleAction(Action a) {
   }
   if (screen_ == Screen::Pages) {
     if (pages_->handle(a)) {
+      screen_ = Screen::Home;
+      screenSince_ = nowSeconds();
+    }
+    return;
+  }
+  if (screen_ == Screen::Hub) {
+    if (hub_->handle(a)) {
       screen_ = Screen::Home;
       screenSince_ = nowSeconds();
     }
@@ -1042,18 +1379,41 @@ void App::handleAction(Action a) {
 // ---- apps ------------------------------------------------------------------------------
 
 void App::initApps() {
-  AppContext ctx{gfx_, *art_, *pool_, main_, opt_.demo, {}, {}, {}, {}};
+  AppContext ctx{gfx_, *art_, *pool_, main_, opt_.demo, {}, {}, {}, {}, {}, {}, {}, {}};
   ctx.toast = [this](const std::string& t, Color col) { toast(t, col, 5); };
   ctx.text = [this](const std::string& title, const std::string& init, size_t max, std::function<void(const std::string&)> done) {
     osk_.show(title, init, max, std::move(done));
     SDL_StartTextInput();
+    if (sess_.kind != SessionKind::None && !overlayWin_) {  // no overlay to draw it on: come forward for it
+      SDL_RestoreWindow(win_);
+      SDL_RaiseWindow(win_);
+    }
   };
   ctx.launch = [this](const AppLaunch& l) { return launchApp(l); };
   ctx.confirm = [this](const std::string& t, const std::string& m, const std::string& ok, std::function<void()> fn) {
     openConfirm(t, m, ok, std::move(fn));
   };
+  ctx.installDir = [this](const std::string& slug) {
+    const Installed* in = installer_->installed(slug);
+    return in ? in->versionDir() : fs::path();
+  };
+  ctx.leave = [this] {
+    if (screen_ != Screen::App) return;
+    screen_ = Screen::Home;
+    screenSince_ = nowSeconds();
+    activeApp_ = nullptr;
+  };
+  ctx.stop = [this] {
+    if (sess_.kind != SessionKind::App) return;
+    stopAsked_ = true;
+    stopAskedAt_ = nowSeconds();
+    proc_.terminate();
+  };
+  ctx.stopping = [this] { return stopAsked_; };
   appCtx_ = std::make_unique<AppContext>(std::move(ctx));
   apps_.push_back(std::make_unique<JellyfinApp>(*appCtx_));
+  apps_.push_back(std::make_unique<ChiakiApp>(*appCtx_));
+  apps_.push_back(std::make_unique<OrbitApp>(*appCtx_));
   if (opt_.demo)
     for (auto& a : apps_) a->loadDemo();
 }
@@ -1071,6 +1431,12 @@ void App::appendApps(std::vector<GameEntry>& g) const {
     e.slug = "app:" + i.id;
     e.name = i.name;
     e.tags = "App";
+    if (a->package()) {
+      if (auto it = appLatest_.find(e.slug); it != appLatest_.end()) {
+        e.hasBuild = true;
+        e.build = it->second;
+      }
+    }
     e.blurb = i.blurb;
     e.logoUrl = i.artUrl;  // tile art only: a full-bleed hero would blow the 16:9 art up
     g.push_back(std::move(e));
@@ -1092,15 +1458,111 @@ bool App::launchApp(const AppLaunch& l) {
   }
   lastLaunchAt_ = nowSeconds();
   std::string err;
-  if (!proc_.spawnArgv(l.exe, l.workdir, l.args, dataDir() / "logs" / "mpv.log", err, l.env)) {
+  if (!proc_.spawnArgv(l.exe, l.workdir, l.args, dataDir() / "logs" / l.log, err, l.env)) {
     toast(err, theme::err, 7);
     return false;
   }
   sess_ = Session{SessionKind::App, "app:" + activeApp_->info().id, l.title, nowSeconds(), nowSeconds(), true};
   sessionApp_ = activeApp_;
+  input_.setGuideReserved(sessionApp_->ownsGuideButton());
   beginSession();
   input_.tick(0.4f, 60);
   return true;
+}
+
+bool App::newer(const GameEntry& g, const Installed& in) const {
+  if (!g.hasBuild) return false;
+  // The store says which version of a game to run, even an older one. Apps only move forward.
+  return isAppSlug(g.slug) ? packages::compareVersions(g.build.version, in.version) > 0 : g.build.version != in.version;
+}
+
+void App::checkAppUpdates(bool asked) {
+  if (opt_.demo || offline_ || (!asked && nowSeconds() - appCheckAt_ < 6 * 3600)) return;
+  appCheckAt_ = nowSeconds();
+  for (auto& a : apps_) {
+    const std::string slug = "app:" + a->info().id, name = a->info().name;
+    const Installed* in = installer_->installed(slug);
+    if (!a->package() || !in || installer_->job(slug)) continue;  // nobody is asked about apps that aren't here
+    pool_->run<Result<BuildDownload>>(main_, a->package()->source.resolve, [this, slug, name, asked](Result<BuildDownload> r) {
+      const Installed* now = installer_->installed(slug);
+      if (!now) return;
+      if (!r.ok) {
+        logf("update check for %s: %s", slug.c_str(), r.error.c_str());
+        if (asked) toast(r.error, theme::warn, 6);
+        return;
+      }
+      appLatest_[slug] = r.value.info;
+      for (auto& g : games_)
+        if (g.slug == slug) { g.hasBuild = true; g.build = r.value.info; }
+      const GameEntry* g = gameBySlug(slug);
+      if (g && newer(*g, *now)) toast(name + " " + g->build.version + " is available", theme::ember, 5);
+      else if (asked) toast(name + " is up to date", theme::ok);
+    });
+  }
+}
+
+void App::uninstallApp(const std::string& slug, bool forget) {
+  const AppModule* app = appFor(slug);
+  if (!app || sess_.slug == slug || !installer_->uninstall(slug)) return;
+  appLatest_.erase(slug);
+  for (auto& g : games_)
+    if (g.slug == slug) g.hasBuild = false;
+  if (forget) {
+    std::error_code ec;
+    fs::remove_all(dataDir() / "app-data" / app->info().id, ec);
+  }
+  toast(upper(app->info().name) + " UNINSTALLED", theme::dim);
+  rebuildView();
+}
+
+void App::openAppMenu(const GameEntry& g) {
+  AppModule* app = appFor(g.slug);
+  if (!app || !app->package()) return doPrimary(g);  // built in: nothing to manage
+  const std::string slug = g.slug, name = g.name;
+  const Installed* in = installer_->installed(slug);
+  const auto job = installer_->job(slug);
+  const bool busy = job && job->active();
+  menu_ = Menu{};
+  menu_.open = true;
+  menu_.title = name;
+  menu_.openedAt = nowSeconds();
+  enum { Primary_ = 1, Guide, Update, Check, Cancel, Remove, Forget };
+  if (busy) menu_.items.push_back({"CANCEL INSTALL", "Keeps the download so you can resume", Cancel});
+  if (!in && !busy) {
+    const Primary p = primaryFor(g);
+    menu_.items.push_back({"INSTALL", p.kind == Kind::Unavailable ? app->package()->unsupported : "About " + humanBytes(app->package()->approxBytes), Primary_, p.enabled});
+  }
+  if (in) menu_.items.push_back({"OPEN", "", Primary_});
+  if (in && !busy) {
+    if (newer(g, *in)) menu_.items.push_back({"UPDATE TO " + g.build.version, "You have " + in->version, Update, !offline_});
+    else menu_.items.push_back({"CHECK FOR AN UPDATE", "You have " + in->version, Check, !offline_});
+  }
+  menu_.items.push_back({"HOW IT WORKS", "Setting it up, and what the buttons do", Guide});
+  if (in && !busy) {
+    menu_.items.push_back({"UNINSTALL", "Keeps its settings for next time", Remove, true, true});
+    menu_.items.push_back({"UNINSTALL AND FORGET", "Also removes sign-ins, pairings and settings", Forget, true, true});
+  }
+  menu_.onPick = [this, app, slug, name](int id) {
+    const GameEntry* e = gameBySlug(slug);
+    if (!e) return;
+    switch (id) {
+      case Primary_: doPrimary(*e); break;
+      case Update: install(*e); break;
+      case Check: checkAppUpdates(true); break;
+      case Cancel: installer_->cancel(slug); break;
+      case Guide:
+        activeApp_ = app;
+        screen_ = Screen::App;
+        screenSince_ = nowSeconds();
+        app->openGuide();
+        break;
+      case Remove: uninstallApp(slug, false); break;
+      case Forget:
+        openConfirm("Forget " + name + "?", "Its sign-ins, pairings and settings will be removed from this console along with the app.", "UNINSTALL",
+                    [this, slug] { uninstallApp(slug, true); });
+        break;
+    }
+  };
 }
 
 // ---- menus ---------------------------------------------------------------------------
@@ -1122,10 +1584,7 @@ void App::openConfirm(const std::string& title, const std::string& msg, const st
 void App::openGameMenu() {
   const GameEntry* g = selected();
   if (!g) return;
-  if (isAppSlug(g->slug)) {  // apps have no install options
-    doPrimary(*g);
-    return;
-  }
+  if (isAppSlug(g->slug)) return openAppMenu(*g);
   std::string slug = g->slug, name = g->name;
   const Installed* inst = installer_->installed(slug);
   auto job = installer_->job(slug);
@@ -1133,16 +1592,19 @@ void App::openGameMenu() {
 
   menu_ = Menu{};
   menu_.open = true;
-  menu_.title = upper(name);
+  menu_.title = name;
   menu_.openedAt = nowSeconds();
-  enum { PlayWebId = 1, Cancel, Reinstall, Uninstall, Folder };
+  enum { PlayWebId = 1, Cancel, Reinstall, Uninstall, Folder, Details, Pin };
+  const bool pinned = prefs().isPinned(slug);
+  menu_.items.push_back({"DETAILS", "Achievements, leaderboards, what's new and servers", Details, !offline_});
   if (g->isWeb() && g->hasBuild) menu_.items.push_back({"PLAY IN BROWSER", "Run the web version instead", PlayWebId, !offline_ && !installing});
   if (installing) menu_.items.push_back({"CANCEL INSTALL", "Keeps the download so you can resume", Cancel});
   if (inst && !installing) {
     if (g->hasBuild) menu_.items.push_back({"REINSTALL", "Fresh copy of v" + g->build.version, Reinstall, !offline_});
-    menu_.items.push_back({"SHOW INSTALL FOLDER", "", Folder});
+    if (!netctl_->canPower()) menu_.items.push_back({"SHOW INSTALL FOLDER", "", Folder});  // pointless on a console
     menu_.items.push_back({"UNINSTALL", "Removes the game files. Saves are kept.", Uninstall, true, true});
   }
+  menu_.items.insert(menu_.items.begin() + 1, {pinned ? "UNPIN" : "PIN TO THE FRONT", pinned ? "" : "Keeps it first in your library", Pin});
   menu_.sel = 0;
   menu_.onPick = [this, slug, name](int id) {
     const GameEntry* g = nullptr;
@@ -1150,6 +1612,20 @@ void App::openGameMenu() {
       if (x.slug == slug) g = &x;
     if (!g) return;
     switch (id) {
+      case Details:
+        hub_->openGame(slug);
+        openHub();
+        break;
+      case Pin:
+        prefs().setPinned(slug, !prefs().isPinned(slug));
+        saveSettings();
+        {
+          std::vector<GameEntry> again;
+          for (auto& x : games_)
+            if (!isAppSlug(x.slug)) again.push_back(x);
+          applyLibrary(std::move(again));
+        }
+        break;
       case PlayWebId:
         if (sess_.kind == SessionKind::None) launchWeb(*g);
         break;
@@ -1167,7 +1643,7 @@ void App::openGameMenu() {
         break;
       }
       case Uninstall:
-        openConfirm("UNINSTALL " + upper(name) + "?", "The game files will be removed from this device. Your saves and progress stay with your account.", "UNINSTALL",
+        openConfirm("Uninstall " + name + "?", "The game files will be removed from this device. Your saves and progress stay with your account.", "UNINSTALL",
                     [this, slug, name] {
                       if (installer_->uninstall(slug)) {
                         toast(upper(name) + " UNINSTALLED", theme::dim);
@@ -1178,6 +1654,44 @@ void App::openGameMenu() {
         break;
     }
   };
+}
+
+void App::openHub() {
+  if (screen_ == Screen::Hub) return;
+  screen_ = Screen::Hub;
+  screenSince_ = nowSeconds();
+}
+
+ui::ShowMenu App::showMenu() {
+  return [this](const std::string& title, const std::vector<ui::MenuChoice>& items, std::function<void(int)> picked) {
+    menu_ = Menu{};
+    menu_.open = !items.empty();
+    menu_.title = title;
+    for (size_t i = 0; i < items.size(); ++i)
+      menu_.items.push_back({items[i].label, items[i].sub, static_cast<int>(i), items[i].enabled, items[i].danger});
+    menu_.openedAt = nowSeconds();
+    menu_.onPick = std::move(picked);
+  };
+}
+
+void App::askSignOut() {
+  openConfirm("SIGN OUT?", "Installed games stay on this console. You'll need your phone to sign in again.", "SIGN OUT", [this] { signOut(); });
+}
+
+// Everything Volcano OS keeps, item by item: the data folder may be shared with something else.
+void App::resetConsole() {
+  if (!installer_->jobs().empty() || sess_.kind != SessionKind::None) return toast("WAIT FOR DOWNLOADS AND GAMES TO FINISH FIRST", theme::warn);
+  if (opt_.demo) return toast("DEMO: WOULD RESET THE CONSOLE", theme::ok);
+  for (auto& [slug, version] : installer_->installs()) installer_->uninstall(slug);
+  syncDevice();
+  signOut();
+  std::error_code ec;
+  for (const char* f : {"settings.json", "device.json", "jellyfin.json"}) fs::remove(dataDir() / f, ec);
+  for (const char* d : {"art", "web-profile", "logs", "app-data"}) fs::remove_all(dataDir() / d, ec);
+  prefs() = Prefs{};
+  applyPrefs();
+  saveSettings();
+  toast("THIS CONSOLE HAS BEEN RESET", theme::ok, 6);
 }
 
 void App::openPage(PageTab t) {
@@ -1226,21 +1740,24 @@ void App::openControlCenter() {
   cc_.open = true;
   cc_.openedAt = nowSeconds();
   cc_.signedIn = screen_ == Screen::Home;
-  enum { Achievements = 1, Social, Profile, Refresh, Network, Bluetooth, Fullscreen, SignOut, Power };
   const bool in = cc_.signedIn;
   const bool online = !offline_ || opt_.demo;
   if (in) {
-    cc_.items.push_back({"Achievements", Achievements, ui::Icon::Trophy, online});
-    cc_.items.push_back({"Social", Social, ui::Icon::Users, online});
-    cc_.items.push_back({"Profile", Profile, ui::Icon::User, online});
-    cc_.items.push_back({"Refresh library", Refresh, ui::Icon::Refresh, !offline_});
+    const size_t ups = updates().size(), busy = installer_->jobs().size();
+    cc_.items.push_back({"Store", CcStore, ui::Icon::Bag, online});
+    cc_.items.push_back({busy ? "Downloading" : ups ? "Updates (" + std::to_string(ups) + ")" : "Downloads", CcDownloads, ui::Icon::Download});
+    cc_.items.push_back({inboxCount_ ? "Inbox (" + std::to_string(inboxCount_) + ")" : "Inbox", CcInbox, ui::Icon::Bell});
+    cc_.items.push_back({"Achievements", CcAchievements, ui::Icon::Trophy, online});
+    cc_.items.push_back({"Social", CcSocial, ui::Icon::Users, online});
+    cc_.items.push_back({"Refresh library", CcRefresh, ui::Icon::Refresh, !offline_});
+  } else {
+    // On the sign-in screen, with no network there is nothing else to do.
+    cc_.items.push_back({"Network", CcNetwork, ui::Icon::Wifi});
+    cc_.items.push_back({"Bluetooth", CcBluetooth, ui::Icon::Bluetooth});
   }
-  // Always offered, including on the sign-in screen: with no network there is nothing else to do.
-  cc_.items.push_back({"Network", Network, ui::Icon::Wifi});
-  cc_.items.push_back({"Bluetooth", Bluetooth, ui::Icon::Bluetooth});
-  cc_.items.push_back({fullscreen_ ? "Windowed" : "Full screen", Fullscreen, ui::Icon::Expand});
-  if (in) cc_.items.push_back({"Sign out", SignOut, ui::Icon::SignOut, true, true});
-  cc_.items.push_back({"Power", Power, ui::Icon::Power});
+  cc_.items.push_back({"Settings", CcSettings, ui::Icon::Display});
+  if (in) cc_.items.push_back({"Sign out", CcSignOut, ui::Icon::SignOut, true, true});
+  cc_.items.push_back({"Power", CcPower, ui::Icon::Power});
   cc_.row = 1;
   cc_.sel = 0;
   ccNetLoaded_ = false;
@@ -1256,7 +1773,6 @@ void App::handleControlCenter(Action a) {
   const int nCards = player_.gamertag.empty() ? 2 : 3;
   const int nItems = static_cast<int>(cc_.items.size());
   const bool hasCards = true;
-  enum { Achievements = 1, Social, Profile, Refresh, Network, Bluetooth, Fullscreen, SignOut, Power };
   switch (a) {
     case Action::Left:
     case Action::Right: {
@@ -1286,15 +1802,18 @@ void App::handleControlCenter(Action a) {
       if (!it.enabled) { input_.tick(0.15f, 20); break; }
       cc_.open = false;
       switch (it.id) {
-        case Achievements: openPage(PageTab::Achievements); break;
-        case Social: openPage(PageTab::Social); break;
-        case Profile: openPage(PageTab::Profile); break;
-        case Refresh: refreshLibrary(false); break;
-        case Network: openSystem(SysTab::Wifi); break;
-        case Bluetooth: openSystem(SysTab::Bluetooth); break;
-        case Fullscreen: setFullscreen(!fullscreen_); break;
-        case SignOut: signOut(); break;
-        case Power: openSystem(SysTab::About); break;
+        case CcStore: hub_->openStore(); openHub(); break;
+        case CcDownloads: hub_->openDownloads(); openHub(); break;
+        case CcInbox: hub_->openInbox(); openHub(); break;
+        case CcAchievements: openPage(PageTab::Achievements); break;
+        case CcSocial: openPage(PageTab::Social); break;
+        case CcProfile: openPage(PageTab::Profile); break;
+        case CcRefresh: refreshLibrary(false); break;
+        case CcNetwork: openSystem(SysTab::Wifi); break;
+        case CcBluetooth: openSystem(SysTab::Bluetooth); break;
+        case CcSettings: openSystem(SysTab::Sound); break;
+        case CcSignOut: askSignOut(); break;
+        case CcPower: openSystem(SysTab::About); break;
       }
       input_.tick(0.2f, 25);
       break;
@@ -1342,10 +1861,11 @@ void App::shutdownOverlay() {
 }
 
 void App::beginSession() {
+  stopAsked_ = false;
+  sfx_.suspend(true);
   gameStatus_.clear();
   panel_ = false;
   quitArmed_ = false;
-  lastInvitePoll_ = nowSeconds() - 20;  // first invite check ~10s in
   gameToasts_.clear();
   double now = nowSeconds();
   gameToasts_.push_back({"info", "VOLCANO OS", "HOLD START + SELECT FOR THE MENU", now, now + 5});
@@ -1374,6 +1894,12 @@ void App::openPanel() {
   quitArmed_ = false;
   panelOpened_ = nowSeconds();
   panelFriends_.clear();
+  panelAudio_ = {};
+  pool_->run<AudioState>(main_, [this] { return sysctl_->audio(); }, [this](AudioState a) {
+    // The row appears just under Resume: keep the cursor on what it was on.
+    if (a.supported && !panelAudio_.supported && panelSel_ > 0) ++panelSel_;
+    panelAudio_ = std::move(a);
+  });
   if (!overlayWin_) {  // no native overlay: show it in the launcher window, in front of the game
     SDL_ShowWindow(win_);
     SDL_RestoreWindow(win_);
@@ -1404,56 +1930,127 @@ void App::closePanel(bool restoreGame) {
   if (restoreGame && !overlayWin_ && sess_.kind != SessionKind::None) SDL_MinimizeWindow(win_);
 }
 
+std::vector<App::PanelRow> App::panelRows() const {
+  std::vector<PanelRow> r = {PanelRow::Resume};
+  if (sess_.kind == SessionKind::App && sessionApp_ && !sessionApp_->typeSteps().empty()) r.push_back(PanelRow::Type);
+  if (panelAudio_.supported) r.push_back(PanelRow::Volume);
+  if (sess_.kind != SessionKind::WebGame) r.push_back(PanelRow::Switch);
+  r.push_back(PanelRow::Quit);
+  return r;
+}
+
+void App::panelVolume(int d) {
+  if (d) {
+    panelAudio_.volume = std::max(0, std::min(100, panelAudio_.volume / 5 * 5 + d));
+    panelAudio_.muted = false;
+  }
+  panelVolDirty_ = true;
+  if (panelVolBusy_) return;
+  panelVolBusy_ = true;
+  panelVolDirty_ = false;
+  pool_->run<NetOp>(
+      main_, [this, v = panelAudio_.volume, m = panelAudio_.muted] {
+        NetOp r = sysctl_->setVolume(v);
+        return r.ok ? sysctl_->setMuted(m) : r;
+      },
+      [this](NetOp) {
+        panelVolBusy_ = false;
+        if (panelVolDirty_) panelVolume(0);  // it moved again meanwhile: send the newest value
+      });
+}
+
 void App::panelAction() {
-  bool native = sess_.kind == SessionKind::Native || sess_.kind == SessionKind::App;
-  if (panelSel_ == 0) {
-    closePanel();
-  } else if (panelSel_ == 1) {
-    if (native) {
+  const std::vector<PanelRow> rows = panelRows();
+  const bool native = sess_.kind != SessionKind::WebGame;
+  switch (rows[std::min<size_t>(panelSel_, rows.size() - 1)]) {
+    case PanelRow::Resume: closePanel(); break;
+    case PanelRow::Type:
+      // The keyboard takes the menu's place on the overlay; the text follows once that has gone.
+      closePanel(false);
+      osk_.show("Type into " + sess_.name, "", 256, [this](const std::string& t) {
+        typeText_ = t;
+        typeAt_ = nowSeconds() + 0.7;
+      });
+      SDL_StartTextInput();
+      break;
+    case PanelRow::Volume:
+      panelAudio_.muted = !panelAudio_.muted;
+      panelVolume(0);
+      break;
+    case PanelRow::Switch:
       closePanel(false);  // staying in the launcher: bring it forward rather than minimising it
       SDL_ShowWindow(win_);
       SDL_RaiseWindow(win_);
-    } else {
-      web_->close();
-      closePanel();
-    }
-  } else if (panelSel_ == 2 && native) {
-    if (!quitArmed_) {
-      quitArmed_ = true;
-      input_.tick(0.3f, 40);
-    } else {
-      proc_.terminate();
-      closePanel();
-    }
+      break;
+    case PanelRow::Quit:
+      if (!native) {
+        web_->close();
+        closePanel();
+      } else if (!quitArmed_) {
+        quitArmed_ = true;
+        input_.tick(0.3f, 40);
+      } else {
+        stopAsked_ = true;  // so its exit code is not reported as a crash
+        stopAskedAt_ = nowSeconds();
+        proc_.terminate();
+        closePanel();
+      }
+      break;
   }
 }
 
-void App::pollInvites(double now) {
-  if (opt_.demo || sess_.slug.empty() || !api_.hasToken() || now - lastInvitePoll_ < 30) return;
+// Invites and friend requests, plus a sign of life so friends see this console as online.
+void App::pollInbox(double now) {
+  if (opt_.demo || !api_.hasToken() || offline_ || player_.gamertag.empty()) return;
+  if (sess_.kind == SessionKind::None && !saver_ && now - lastHello_ > 120) {
+    lastHello_ = now;
+    pool_->submit([this] { api_.request("POST", "/api/presence", "{}"); });
+  }
+  const bool playing = sess_.kind != SessionKind::None;
+  if (now - lastInvitePoll_ < (playing ? 30 : 60)) return;
   lastInvitePoll_ = now;
-  pool_->run<Result<std::string>>(
-      main_, [this, slug = sess_.slug] { return api_.request("GET", "/api/invites?game=" + urlEncode(slug)); },
-      [this](Result<std::string> r) {
-        if (!r.ok || sess_.kind == SessionKind::None) return;
-        json j = json::parse(r.value, nullptr, false);
-        if (!j.is_array()) return;
-        for (auto& inv : j) {
-          if (!inv.is_object() || !inv.contains("id") || !inv["id"].is_number()) continue;
-          int64_t id = inv["id"].get<int64_t>();
-          if (!seenInvites_.insert(id).second) continue;
-          GameEvent e;
-          e.kind = "toast";
-          e.title = "GAME INVITE";
-          e.body = upper(inv.value("from", "A friend")) + " INVITED YOU";
-          onGameEvent(e);
+  hub_->pollInbox([this](const hub::Invite& i) {
+    if (sess_.kind != SessionKind::None) {
+      GameEvent e;
+      e.kind = "toast";
+      e.title = "GAME INVITE";
+      e.body = i.from + " invited you to " + i.game;
+      onGameEvent(e);
+      notes_.push_back({i.from + " invited you to " + i.game, theme::ok, nowSeconds()});
+    } else {
+      toast(upper(i.from) + " INVITED YOU TO " + upper(i.game), theme::ok, 8);
+    }
+  });
+}
+
+void App::typeIntoSession(double now) {
+  if (typeText_.empty() || now < typeAt_ || osk_.isOpen() || !sessionApp_) return;
+  // One short helper process per step, and none once the app has gone: if our window gets the keyboard back
+  // while the helper's stand-in keyboard still exists, SDL 2 crashes on its key map.
+  pool_->run<CmdResult>(
+      main_, [this, steps = sessionApp_->typeSteps(), text = std::move(typeText_), mine = sessionNo_.load()] {
+        CmdResult r;
+        for (auto& cmd : steps) {
+          if (sessionNo_ != mine) break;
+          r = runCmd(cmd, 30, std::find(cmd.begin(), cmd.end(), "-") != cmd.end() ? text : "");
+          if (r.code != 0) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(900));  // long enough to see that it closed the app
         }
+        return r;
+      },
+      [this](CmdResult r) {
+        if (r.code == 0) return;
+        logf("typing failed (%d): %s", r.code, firstLine(r.out).c_str());
+        toast("COULDN'T TYPE THAT. A USB KEYBOARD WILL WORK.", theme::warn, 6);
       });
+  typeText_.clear();
 }
 
 void App::renderOverlay(double now) {
   while (!gameToasts_.empty() && gameToasts_.front().until < now) gameToasts_.pop_front();
-  if (!overlayWin_ || !ovReady_) return;  // fallback path draws inside the launcher
-  bool want = sess_.kind != SessionKind::None && (panel_ || (!gameToasts_.empty() && !overlayWin_->takesFocus()));
+  if (!overlayWin_ || !ovReady_ || panelDemo_) return;  // fallback path draws inside the launcher
+  const bool keys = sess_.kind != SessionKind::None && osk_.isOpen();
+  bool want = sess_.kind != SessionKind::None && (panel_ || keys || (!gameToasts_.empty() && !overlayWin_->takesFocus()));
   if (!want) {
     if (overlayWin_->visible()) {
       overlayWin_->show(false);
@@ -1466,6 +2063,7 @@ void App::renderOverlay(double now) {
   ovGfx_.begin(Color(0, 0, 0, 0));
   drawGameToasts(ovGfx_, now);
   if (panel_) drawPanel(ovGfx_, now);
+  if (keys) osk_.draw(ovGfx_, input_.style(), now);
   SDL_RenderFlush(ovRen_);
   if (const char* dump = std::getenv("VOS_DUMP_OVERLAY")) IMG_SavePNG(ovSurf_, dump);  // debugging aid
   overlayWin_->present(ovSurf_->pixels, ovSurf_->w, ovSurf_->h, ovSurf_->pitch);

@@ -9,8 +9,8 @@ xwayland
 libsdl2-2.0-0
 libsdl2-ttf-2.0-0
 libsdl2-image-2.0-0
-libcurl4
-libarchive13
+libcurl4t64
+libarchive13t64
 
 # Graphics (Mesa vc4/v3d drivers for Pi 3/4/5) and input.
 libgl1-mesa-dri
@@ -26,11 +26,14 @@ rfkill
 iw
 wireless-regdb
 
-# Audio (incl. Bluetooth audio).
+# Audio (incl. Bluetooth audio). wireplumber has wpctl, which Settings > Sound drives.
 pipewire-audio
+wireplumber
 alsa-utils
 
-# Session plumbing: logind/PAM session for the kiosk user, user D-Bus for pipewire.
+# Session plumbing: logind/PAM session for the kiosk user, user D-Bus for pipewire, polkit
+# for the Restart / Shut down buttons and the time zone setting.
+polkitd
 libpam-systemd
 dbus-user-session
 
@@ -38,6 +41,21 @@ dbus-user-session
 chromium
 fonts-liberation
 fonts-noto-color-emoji
+# Arrows and symbols the others lack (Orbit's channel banner uses some).
+fonts-dejavu-core
+
+# For chiaki-ng, which the player can install: its release brings most libraries but expects these. wtype puts
+# text from the on-screen keyboard into it.
+libopengl0
+libgl1
+libasound2t64
+libvulkan1
+mesa-vulkan-drivers
+libva2
+libva-drm2
+libva-x11-2
+libva-wayland2
+wtype
 
 # Video player for the Jellyfin app (driven over its JSON IPC socket by the launcher).
 mpv

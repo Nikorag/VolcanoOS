@@ -19,11 +19,9 @@ fs::path cachePath(const std::string& url) {
 using SurfacePtr = std::shared_ptr<SDL_Surface>;
 
 // Area-average downscale (SDL_BlitScaled is nearest-neighbour and sparkles on halftone art).
-SurfacePtr boxShrink(SurfacePtr in, int maxDim) {
-  if (!in || maxDim <= 0 || std::min(in->w, in->h) <= maxDim) return in;
+SurfacePtr shrinkBy(SurfacePtr in, float k) {
   SDL_Surface* src = SDL_ConvertSurfaceFormat(in.get(), SDL_PIXELFORMAT_RGBA32, 0);
   if (!src) return in;
-  const float k = static_cast<float>(maxDim) / std::min(src->w, src->h);  // shorter edge becomes maxDim
   const int dw = std::max(1, int(src->w * k)), dh = std::max(1, int(src->h * k));
   SDL_Surface* dst = SDL_CreateRGBSurfaceWithFormat(0, dw, dh, 32, SDL_PIXELFORMAT_RGBA32);
   if (!dst) {
@@ -51,24 +49,22 @@ SurfacePtr boxShrink(SurfacePtr in, int maxDim) {
   return SurfacePtr(dst, SDL_FreeSurface);
 }
 
+// The shorter edge becomes maxDim.
+SurfacePtr boxShrink(SurfacePtr in, int maxDim) {
+  if (!in || maxDim <= 0 || std::min(in->w, in->h) <= maxDim) return in;
+  return shrinkBy(in, static_cast<float>(maxDim) / std::min(in->w, in->h));
+}
+
 SurfacePtr decode(const std::string& bytes) {
   SDL_RWops* rw = SDL_RWFromConstMem(bytes.data(), static_cast<int>(bytes.size()));
   if (!rw) return nullptr;
   SDL_Surface* s = IMG_Load_RW(rw, 1);
   if (!s) return nullptr;
+  SurfacePtr out(s, SDL_FreeSurface);
   // Keep GPU memory sane: 1920 on the long edge is plenty for a 1080p UI.
   const int kMax = 1920;
-  if (s->w > kMax || s->h > kMax) {
-    float k = static_cast<float>(kMax) / std::max(s->w, s->h);
-    SDL_Surface* d = SDL_CreateRGBSurfaceWithFormat(0, std::max(1, int(s->w * k)), std::max(1, int(s->h * k)), 32,
-                                                    SDL_PIXELFORMAT_RGBA32);
-    if (d) {
-      SDL_BlitScaled(s, nullptr, d, nullptr);
-      SDL_FreeSurface(s);
-      s = d;
-    }
-  }
-  return SurfacePtr(s, SDL_FreeSurface);
+  if (std::max(s->w, s->h) > kMax) out = shrinkBy(out, static_cast<float>(kMax) / std::max(s->w, s->h));
+  return out;
 }
 
 }  // namespace
@@ -126,6 +122,7 @@ const ArtImage* Art::get(const std::string& url, int maxDim) {
         it->second.h = s->h;
         it->second.readyAt = nowSeconds();
         it->second.state = it->second.tex ? ArtImage::Ready : ArtImage::Failed;
+        if (!it->second.tex) logf("artwork upload failed (%dx%d): %s", s->w, s->h, SDL_GetError());
       });
   return nullptr;
 }

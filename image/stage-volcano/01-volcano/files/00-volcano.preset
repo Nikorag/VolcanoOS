@@ -1,0 +1,4 @@
+# The image ships in its "first boot" state, and on a first boot systemd enables every
+# service no preset mentions: SSH (when built with VOLCANO_SSH=0), a second network manager,
+# Raspberry Pi OS's user setup dialog. Keep exactly what the image build enabled.
+disable *

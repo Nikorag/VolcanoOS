@@ -1,5 +1,5 @@
 #!/bin/bash
-# Turn a fresh Debian 12 (bookworm) arm64 VM into a Volcano OS console, using the same
+# Turn a fresh Debian 13 (trixie) arm64 VM into a Volcano OS console, using the same
 # package list, service, Plymouth theme and Chromium settings as the Pi image.
 #
 #   sudo ./utm/provision.sh        (from a checkout of this repo, inside the VM)
@@ -8,6 +8,9 @@
 # Updating after code changes: sudo ./utm/provision.sh --update   (rebuild + restart only)
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+
+. /etc/os-release
+[ "${VERSION_CODENAME:-}" = trixie ] || { echo "needs Debian 13 (trixie); this is ${PRETTY_NAME:-unknown}" >&2; exit 1; }
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE="$REPO/image/stage-volcano"
@@ -21,12 +24,19 @@ vm_dropin() {
     > /etc/systemd/system/volcano.service.d/vm.conf
 }
 
+# Lets the console user change the time zone without a password.
+polkit_rule() {
+  install -d /etc/polkit-1/rules.d
+  install -m 644 "$STAGE/01-volcano/files/50-volcano.rules" /etc/polkit-1/rules.d/50-volcano.rules
+}
+
 build() {
   apt-get install -y --no-install-recommends $BUILD_DEPS
   rm -rf /tmp/volcano-build
   cmake -S "$REPO" -B /tmp/volcano-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/volcano
   cmake --build /tmp/volcano-build -j"$(nproc)"
   cmake --install /tmp/volcano-build
+  "$STAGE/01-volcano/files/egl/build.sh" /opt/volcano/lib/games
 }
 
 if [ "${1:-}" = "--update" ]; then
@@ -34,6 +44,7 @@ if [ "${1:-}" = "--update" ]; then
   install -m 644 "$STAGE/01-volcano/files/volcano.service" /etc/systemd/system/volcano.service
   install -m 755 "$STAGE/01-volcano/files/volcano-session" /usr/libexec/volcano/session
   vm_dropin
+  polkit_rule
   systemctl daemon-reload
   systemctl restart volcano.service
   exit 0
@@ -65,6 +76,7 @@ plymouth-set-default-theme volcano
 update-initramfs -u || true
 
 vm_dropin
+polkit_rule
 
 # Quiet boot + Plymouth, as on the Pi.
 if ! grep -q 'plymouth.ignore-serial-consoles' /etc/default/grub; then
@@ -75,6 +87,7 @@ fi
 # Debian's desktop-less installs manage the network with ifupdown; hand it to NetworkManager.
 sed -i 's/^\(auto\|allow-hotplug\|iface\)/#\1/' /etc/network/interfaces 2>/dev/null || true
 systemctl disable --now systemd-networkd 2>/dev/null || true
+sed -i 's/^#* *AlwaysPairable *=.*/AlwaysPairable = true/' /etc/bluetooth/main.conf
 systemctl enable NetworkManager.service bluetooth.service volcano.service
 systemctl set-default multi-user.target
 echo

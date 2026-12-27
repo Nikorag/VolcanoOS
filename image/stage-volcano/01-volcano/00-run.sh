@@ -5,6 +5,8 @@
 install -d "${ROOTFS_DIR}/usr/src/volcano"
 cp -a files/volcano-src/. "${ROOTFS_DIR}/usr/src/volcano/"
 
+cp -a files/egl "${ROOTFS_DIR}/usr/src/volcano-egl"
+
 install -m 644 files/volcano.service "${ROOTFS_DIR}/etc/systemd/system/volcano.service"
 install -d "${ROOTFS_DIR}/usr/libexec/volcano"
 install -m 755 files/volcano-session "${ROOTFS_DIR}/usr/libexec/volcano/session"
@@ -17,6 +19,10 @@ install -d "${ROOTFS_DIR}/etc/systemd/journald.conf.d"
 install -m 644 files/journald-volcano.conf "${ROOTFS_DIR}/etc/systemd/journald.conf.d/volcano.conf"
 install -m 644 files/modprobe-volcano.conf "${ROOTFS_DIR}/etc/modprobe.d/volcano.conf"
 install -m 644 files/modules-volcano.conf "${ROOTFS_DIR}/etc/modules-load.d/volcano.conf"
+install -d "${ROOTFS_DIR}/etc/systemd/system-preset"
+install -m 644 files/00-volcano.preset "${ROOTFS_DIR}/etc/systemd/system-preset/00-volcano.preset"
+install -d "${ROOTFS_DIR}/etc/polkit-1/rules.d"
+install -m 644 files/50-volcano.rules "${ROOTFS_DIR}/etc/polkit-1/rules.d/50-volcano.rules"
 install -d "${ROOTFS_DIR}/etc/NetworkManager/conf.d"
 install -m 644 files/networkmanager-volcano.conf "${ROOTFS_DIR}/etc/NetworkManager/conf.d/volcano.conf"
 

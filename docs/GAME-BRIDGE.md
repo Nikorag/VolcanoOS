@@ -6,8 +6,9 @@ overlay. Players open the overlay's menu with **Home** (Guide, or hold Start+Sel
 ## What the player sees
 - **Toasts / achievements:** top-right, ~5.5s, max 3 on screen. Games are rate limited to a burst of 5 then 1 per second.
 - **Menu (Home):** resume, switch to launcher / quit, session timer, your game's status line, friends online.
-- **Invites:** the launcher polls `GET /api/invites?game=<slug>` every 30s while a game runs and shows "X invited you".
-  It never accepts one: the game still does that itself through the API.
+- **Invites:** the launcher checks `GET /api/invites` (every 30s in a game, every minute otherwise) and shows "X invited you".
+  The player accepts from the console's Inbox, which starts the game with the lobby code (below). During a game the
+  launcher never accepts one: the game does that itself through the API.
 
 ## Native games
 The launcher starts a loopback-only HTTP server per session and passes:
@@ -17,6 +18,8 @@ The launcher starts a loopback-only HTTP server per session and passes:
 | `ZONTO_LAUNCHER_URL` | `http://127.0.0.1:<port>` |
 | `ZONTO_LAUNCHER_TOKEN` | random bearer token, valid for this session only |
 | `ZONTO_GAME_SLUG` | the game's slug |
+| `ZONTO_LOBBY` | only when the player accepted an invite: the lobby code to join |
+| `ZONTO_SERVER_ADDRESS`, `ZONTO_SERVER_PORT` | only when the player picked a server on the game's page |
 
 If these are unset the game wasn't started by Volcano OS: do nothing.
 
@@ -42,7 +45,9 @@ if (window.ZontoLauncher) {
 window.addEventListener("zontolauncher", () => { /* injected after the page started */ });
 ```
 
-## Suggested `@zonto/sdk` additions (not applied: that repo is separate)
+An accepted invite reaches a web game as `?zonto_lobby=<code>` on its URL.
+
+## `@zonto/sdk` support (already in the SDK; shown here for reference)
 ```ts
 // sdk/src/launcher.ts
 export function launcherNotify(ev: { kind?: "toast"|"achievement"|"status"; title?: string; body?: string }) {

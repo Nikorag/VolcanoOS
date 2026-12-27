@@ -1,9 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <SDL.h>
 
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <optional>
@@ -19,6 +21,7 @@
 #include "bridge.hpp"
 #include "background.hpp"
 #include "gfx.hpp"
+#include "hub_pages.hpp"
 #include "input.hpp"
 #include "installer.hpp"
 #include "netctl.hpp"
@@ -26,13 +29,24 @@
 #include "qr.hpp"
 #include "overlay.hpp"
 #include "pages.hpp"
+#include "prefs.hpp"
 #include "runner.hpp"
+#include "sfx.hpp"
+#include "sysctl.hpp"
 #include "system_pages.hpp"
 #include "widgets.hpp"
 #include "util.hpp"
 #include "webview.hpp"
 
 namespace vos {
+
+// One step of a --press script: an input, or something to wait for.
+struct ScriptStep {
+  enum Kind { Press, Wait, Settle, Type, Shot, Pad } kind = Press;
+  Action action = Action::Accept;
+  double secs = 0;   // Wait
+  std::string text;  // Type: goes into the on-screen keyboard. Shot: file to write. Pad: Input::scriptPad.
+};
 
 struct Options {
   bool demo = false;          // offline fixture library, fake installs
@@ -45,7 +59,8 @@ struct Options {
   std::string fakeGame;       // demo: really spawn this executable for "native" launches (overlay testing)
   std::string screen;         // demo: "signin" | "menu" | "system"
   std::string app;            // open this app at start-up without a Zonto account (development)
-  std::vector<Action> script; // demo: synthetic inputs, one every few frames
+  std::vector<ScriptStep> script;
+  bool dev = false;           // --dev: run the script outside --demo and act on it without window focus
 };
 
 class App {
@@ -56,7 +71,7 @@ class App {
 
  private:
   // ---- types --------------------------------------------------------------
-  enum class Screen { Boot, SignIn, Home, Pages, System, App };
+  enum class Screen { Boot, SignIn, Home, Pages, Hub, System, App };
   enum class Kind { Install, Update, Play, PlayWeb, OpenApp, Installing, Running, Unavailable };
   struct Primary {
     Kind kind;
@@ -100,6 +115,8 @@ class App {
     bool signedIn = false;
     std::vector<CcItem> items;
   };
+  enum CcId { CcStore = 1, CcDownloads, CcInbox, CcAchievements, CcSocial, CcProfile, CcRefresh, CcNetwork, CcBluetooth, CcSettings, CcSignOut, CcPower };
+  enum class PanelRow { Resume, Type, Volume, Switch, Quit };
   enum class SessionKind { None, Native, WebGame, App };
   struct Session {
     SessionKind kind = SessionKind::None;
@@ -134,10 +151,17 @@ class App {
   void doPrimary(const GameEntry& g);
   void install(const GameEntry& g);
   void launchNative(const GameEntry& g);
-  void launchWeb(const GameEntry& g);
+  void launchWeb(const GameEntry& g, const std::string& ticketedUrl = {});  // url: already recorded and ticketed
+  void playInvite(const hub::AcceptedInvite& a);
+  void joinServer(const std::string& slug, const hub::ServerAddress& a);
+  const GameEntry* gameBySlug(const std::string& slug) const;
+  std::vector<const GameEntry*> updates() const;
+  // Environment for the next launch of a game (the lobby or server the player chose to join).
+  std::map<std::string, std::pair<double, GameProcess::Env>> joinEnv_;
   void endSession(bool crashed, int code);
   void pollSession(double now);
   const GameEntry* selected() const;
+  void selectSlug(const std::string& slug);
 
   // ---- ui -------------------------------------------------------------------------
   void drawBoot(double now);
@@ -147,6 +171,8 @@ class App {
   void drawTopBar(double now);
   void drawPages(double now);
   void drawSystem(double now);
+  void drawHub(double now);
+  void drawSaver(double now);
   void drawHero(const GameEntry* g, double now);
   void drawInfo(const GameEntry* g, double now);
   void drawShelf(double now, float dt);
@@ -170,10 +196,28 @@ class App {
   void openApp(AppModule* app);
   bool launchApp(const AppLaunch& l);
   void appendApps(std::vector<GameEntry>& g) const;
+  void openAppMenu(const GameEntry& g);
+  void uninstallApp(const std::string& slug, bool forget);
+  void checkAppUpdates(bool asked);  // asks each installed app's project whether there is a newer release
+  bool newer(const GameEntry& g, const Installed& in) const;  // is g.build an update for what's on disk?
+  void typeIntoSession(double now);
+  std::map<std::string, BuildInfo> appLatest_;  // by slug, once known
+  double appCheckAt_ = -1e9;
+  std::string typeText_;   // waiting for the overlay to get out of the way
+  std::atomic<int> sessionNo_{0};  // counts sessions that have ended, for the thread that types
+  double typeAt_ = 0;
 
   void openGameMenu();
   void openSystemMenu();
   void openPage(PageTab t);
+  void openHub();  // show whatever screen hub_ was just pointed at
+  void askSignOut();
+  void resetConsole();
+  void applyPrefs();
+  void runScript(double now);
+  ui::ShowMenu showMenu();
+  std::vector<PanelRow> panelRows() const;
+  void panelVolume(int d);
   void openSystem(SysTab t);
   void closeSystem();
   void checkFirstRunNetwork();
@@ -182,7 +226,7 @@ class App {
   void closeMenu() { menu_.open = false; }
   void toast(const std::string& text, Color c = theme::text, double secs = 4.0);
   void setFullscreen(bool on);
-  void saveShot();
+  bool saveShot(const std::string& path);
 
   // ---- in-game overlay ----------------------------------------------------------
   struct GameToast {
@@ -198,7 +242,7 @@ class App {
   // it must send the launcher out of the way again, or the game stays hidden behind it.
   void closePanel(bool restoreGame = true);
   void panelAction();
-  void pollInvites(double now);
+  void pollInbox(double now);
   void renderOverlay(double now);
   void drawGameToasts(Gfx& g, double now);
   void drawPanel(Gfx& g, double now);
@@ -210,6 +254,7 @@ class App {
   Gfx gfx_;
   Input input_;
   MainQueue main_;
+  std::unique_ptr<SysCtl> sysctl_;
   std::unique_ptr<NetCtl> netctl_;  // declared before pool_ so queued jobs never outlive it
   std::unique_ptr<Pool> pool_;
   Api api_;
@@ -217,6 +262,8 @@ class App {
   std::unique_ptr<Art> art_;
   std::unique_ptr<Pages> pages_;
   std::unique_ptr<SystemPages> sys_;
+  std::unique_ptr<HubPages> hub_;
+  Sfx sfx_;
   std::unique_ptr<AppContext> appCtx_;
   std::vector<std::unique_ptr<AppModule>> apps_;
   AppModule* activeApp_ = nullptr;   // the app whose screen is open
@@ -273,7 +320,11 @@ class App {
   std::string gameStatus_;
   std::vector<std::pair<std::string, std::string>> panelFriends_;
   double lastInvitePoll_ = 0, evTokens_ = 5, evLast_ = 0;
-  std::set<int64_t> seenInvites_;
+  AudioState panelAudio_;
+  bool panelVolBusy_ = false, panelVolDirty_ = false;
+  int inboxCount_ = 0;
+  std::vector<Notification> notes_;  // what the toasts said, for the inbox
+  double lastHello_ = 0;             // presence refresh while browsing
 
   Session sess_;
   bool launching_ = false;
@@ -295,7 +346,15 @@ class App {
   uint64_t frameNo_ = 0;
   double startTime_ = 0;
   size_t scriptPos_ = 0;
-  bool shotTaken_ = false;
+  double scriptAt_ = 0;
+  SDL_Texture* shotTex_ = nullptr;  // --shot renders here, at exactly the size asked for
+  int exitCode_ = 0;
+  bool saver_ = false;
+  bool stopAsked_ = false;  // the player quit the game from the menu
+  double stopAskedAt_ = 0;
+  bool panelDemo_ = false;  // --demo --screen panel: a session with no process behind it
+  bool fullscreenPref_ = true;
+  double saverSince_ = 0;
   double lastMouseMove_ = 0;
 };
 

@@ -35,6 +35,7 @@ HttpResponse httpRequest(const HttpRequest& req);
 
 struct DownloadRequest {
   std::string url;
+  std::string bearer;           // sent to the URL's own host only, never to one it redirects to
   fs::path file;                // appended to when resumeFrom > 0
   uint64_t resumeFrom = 0;
   std::function<void(uint64_t now, uint64_t total)> progress;  // absolute byte counts

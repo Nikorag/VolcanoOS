@@ -47,6 +47,7 @@ struct GameEntry {
 struct BuildDownload {
   BuildInfo info;
   std::string url;
+  std::string bearer;  // empty = the URL needs no token
 };
 
 struct LaunchInfo {

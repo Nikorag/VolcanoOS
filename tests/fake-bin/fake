@@ -1,0 +1,27 @@
+#!/bin/sh
+# Stand-in for nmcli, bluetoothctl, wpctl, timedatectl, rfkill and systemctl (symlinked to those
+# names), with the output format of the real tools. Every call is appended to $FAKE_LOG.
+me=$(basename "$0")
+[ -n "$FAKE_LOG" ] && echo "$me $*" >>"$FAKE_LOG"
+case "$me $*" in
+  "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status")
+    printf 'wlan0:wifi:connected:Lava\\: Lounge\neth0:ethernet:unavailable:\nlo:loopback:connected (externally):lo\n' ;;
+  "nmcli -t radio wifi") echo enabled ;;
+  "nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list")
+    printf '*:Lava\\: Lounge:82:WPA2\n :Neighbour:44:WPA2 WPA3\n :Neighbour:61:WPA2\n ::30:WPA2\n :Cafe:20:\n' ;;
+  "nmcli -t -g IP4.ADDRESS device show wlan0") echo '192.168.1.42/24' ;;
+  "nmcli -t -f NAME,TYPE connection show") printf 'Lava\\: Lounge:802-11-wireless\nWired:802-3-ethernet\n' ;;
+  "nmcli -t networking connectivity"*|"nmcli networking connectivity"*|"nmcli -t -f CONNECTIVITY"*) echo full ;;
+  "nmcli "*"wrong-password"*) echo 'Error: Connection activation failed: (7) Secrets were required, but not provided.' >&2; exit 4 ;;
+  "bluetoothctl show") printf 'Controller AA:BB:CC:DD:EE:FF (public)\n\tName: volcano\n\tPowered: yes\n\tDiscovering: no\n' ;;
+  "bluetoothctl devices") printf 'Device 11:22:33:44:55:66 Xbox Wireless Controller\nDevice 77:88:99:AA:BB:CC 77-88-99-AA-BB-CC\n' ;;
+  "bluetoothctl info 22:22:22:22:22:22") printf 'Device 22:22:22:22:22:22 (public)\n\tPaired: yes\n\tBonded: no\n\tConnected: yes\n' ;;
+  "bluetoothctl info 11:22:33:44:55:66")
+    printf 'Device 11:22:33:44:55:66 (public)\n\tName: Xbox Wireless Controller\n\tIcon: input-gaming\n\tPaired: yes\n\tTrusted: yes\n\tConnected: yes\n\tBattery Percentage: 0x46 (70)\n' ;;
+  "wpctl get-volume @DEFAULT_AUDIO_SINK@") echo 'Volume: 0.45 [MUTED]' ;;
+  "wpctl status") cat "$(dirname "$0")/../fixtures/wpctl-status.txt" ;;
+  "wpctl set-default 999") echo 'Object 999 not found' >&2; exit 1 ;;
+  "timedatectl show -p Timezone --value") echo Europe/London ;;
+  "timedatectl list-timezones") printf 'Europe/London\nEurope/Paris\nUTC\n' ;;
+esac
+exit 0
