@@ -164,7 +164,7 @@ int App::run() {
   pages_ = std::make_unique<Pages>(gfx_, api_, *art_, *pool_, main_, std::move(hooks));
   initApps();
   netctl_ = createNetCtl(opt_.demo);
-  sysctl_ = createSysCtl(opt_.demo);
+  sysctl_ = createSysCtl(opt_.demo, opt_.screen.rfind("low-power", 0) == 0);
   SystemPages::Hooks sh;
   sh.toast = [this](const std::string& t, Color c) { toast(t, c, 5); };
   sh.text = [this](const std::string& title, const std::string& init, size_t max, std::function<void(const std::string&)> done) {
@@ -382,6 +382,7 @@ int App::run() {
     main_.drain();
     pollSession(now);
     pollInbox(now);
+    pollPower(now);
     if (screen_ == Screen::App && activeApp_ && sess_.kind == SessionKind::None) activeApp_->tick(now);
 
     if (!opt_.shotPath.empty()) {
@@ -529,7 +530,7 @@ void App::boot() {
     if (opt_.screen == "profile") openPage(PageTab::Profile);
     if (opt_.screen == "wifi") openSystem(SysTab::Wifi);
     if (opt_.screen == "bluetooth") openSystem(SysTab::Bluetooth);
-    if (opt_.screen == "about") openSystem(SysTab::About);
+    if (opt_.screen == "about" || opt_.screen == "low-power-about") openSystem(SysTab::About);
     if (opt_.screen == "sound") openSystem(SysTab::Sound);
     if (opt_.screen == "display") openSystem(SysTab::Display);
     if (opt_.screen == "storage") openSystem(SysTab::Storage);
@@ -538,7 +539,7 @@ void App::boot() {
       saver_ = true;
       saverSince_ = nowSeconds() - 5;
     }
-    if (opt_.screen == "panel") {  // the in-game menu, drawn in the launcher because no game is running
+    if (opt_.screen == "panel" || opt_.screen == "low-power-game") {  // the in-game menu, drawn in the launcher because no game is running
       sess_.kind = SessionKind::Native;
       sess_.slug = "carve-the-fate";
       sess_.name = "Carve The Fate";
@@ -2026,6 +2027,33 @@ void App::pollInbox(double now) {
       toast(upper(i.from) + " INVITED YOU TO " + upper(i.game), theme::ok, 8);
     }
   });
+}
+
+// Says so when the Pi's power is too weak, also over a running game: that is when it draws the most.
+void App::pollPower(double now) {
+  if (powerNone_ || powerBusy_ || screen_ == Screen::Boot || now - powerAt_ < 1) return;
+  powerAt_ = now;
+  powerBusy_ = true;
+  struct Reading { PowerState power; std::string advice; };
+  pool_->run<Reading>(
+      main_, [this, first = powerAdvice_.empty()] {
+        return Reading{sysctl_->power(), first ? supplyAdvice(sysctl_->stats().model) : std::string()};
+      },
+      [this](Reading r) {
+        powerBusy_ = false;
+        powerNone_ = !r.power.pi;
+        if (!r.advice.empty()) powerAdvice_ = r.advice;
+        const PowerWatch::Alert a = power_.update(r.power, nowSeconds());
+        if (a == PowerWatch::Alert::None) return;
+        const bool dropped = a == PowerWatch::Alert::Dropped;
+        logf("power: %s (supply offers %d mA)", dropped ? "the voltage dropped too low" : "weak supply", r.power.supplyMa);
+        const std::string title = dropped ? "LOW POWER" : "WEAK POWER SUPPLY";
+        const std::string note = title + ". USE A " + powerAdvice_ + (dropped ? " SUPPLY." : " ONE.");
+        if (sess_.kind == SessionKind::None) return toast(note, theme::warn, 10);
+        const double t = nowSeconds();
+        gameToasts_.push_back({"warning", title, "Use a " + powerAdvice_ + " power supply", t, t + 8});
+        notes_.push_back({note, theme::warn, t});
+      });
 }
 
 void App::typeIntoSession(double now) {

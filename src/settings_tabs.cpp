@@ -589,10 +589,19 @@ void SystemPages::drawAbout(double now, PadStyle st) {
   cell("Temperature", temp, stats_.cpuTemp >= 80 ? theme::err : stats_.cpuTemp >= 70 ? theme::warn : theme::text);
   cell("Memory", stats_.memTotal ? humanBytes(stats_.memUsed) + " of " + humanBytes(stats_.memTotal) : "-");
   cell("On for", uptimeText(stats_.uptime));
-  cell("Power supply", stats_.model.empty() ? "-" : stats_.lowVoltage ? "Too weak" : "Good", stats_.lowVoltage ? theme::err : theme::text);
+  const PowerState& p = stats_.power;
+  const bool weak = p.low || stats_.powerDropped || p.weakSupply();
+  std::string supply = !p.pi ? "-" : p.low ? "Too low now" : weak ? "Too weak" : "Good";
+  if (p.supplyMa > 0) {
+    std::snprintf(b, sizeof b, " (%.3g A)", p.supplyMa / 1000.0);
+    supply += b;
+  }
+  cell("Power supply", supply, p.low ? theme::err : weak ? theme::warn : theme::text);
   y += 2 * (98 + gap);
-  if (stats_.lowVoltage)
-    g_.text("Use a 5V 5A (27W) supply. A weak one slows the console down and can corrupt saves.", x0 + 8, y, ui::label(18, theme::warn, false));
+  if (weak) {
+    const std::string tip = "Use a " + supplyAdvice(stats_.model) + " supply. A weak one slows the console down and can corrupt saves.";
+    g_.text(g_.ellipsize(tip, ui::label(18, theme::warn, false), w - 16), x0 + 8, y, ui::label(18, theme::warn, false));
+  }
   else
     g_.text(g_.ellipsize("Data folder: " + dataDir().string(), ui::label(18, theme::faint, false), w - 16), x0 + 8, y, ui::label(18, theme::faint, false));
   y += 44;

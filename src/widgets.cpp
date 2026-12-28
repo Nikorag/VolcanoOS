@@ -261,6 +261,7 @@ void icon(Gfx& g, Icon ic, float cx, float cy, float size, Color c) {
     case Icon::Power:
       L(12, 2, 12, 12); A(12, 13, 8.5f, -PI * 0.5f + 0.75f, -PI * 0.5f + 2 * PI - 0.75f);
       break;
+    case Icon::Bolt: L(13, 2, 5, 13.5f); L(5, 13.5f, 12, 13.5f); L(12, 10.5f, 19, 10.5f); L(19, 10.5f, 11, 22); L(13, 2, 12, 10.5f); L(12, 13.5f, 11, 22); break;
     case Icon::Clock:
       g.ring(cx, cy, 9 * u, t, c); L(12, 7, 12, 12); L(12, 12, 15.5f, 14);
       break;

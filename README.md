@@ -18,6 +18,7 @@
 
 - **Apps:** a small framework (`src/apps.hpp`) lets self-contained apps sit beside games on Home (the **Apps** tab). The first is a native **Jellyfin** client: Quick Connect or password sign-in, Continue watching / Next up / libraries / search, show and season pages, resume and watched sync, played through `mpv`. See [docs/APPS.md](docs/APPS.md).
 - **Apps you can add:** **chiaki-ng** (PlayStation Remote Play) and **Orbit** (live TV and media servers) install from the Apps tab, straight from their own projects' releases, checksum verified. Neither is bundled.
+- **Low power warning (Raspberry Pi):** a badge and a pop-up, over a running game too, when the voltage drops too low or the supply offers less than 3 A (the Pi 5 reports this). Settings > System shows the details.
 - **In-game overlay:** Home (Guide, or hold Start+Select) opens a Volcano OS menu over a running game, and games can send toasts / achievement pop-ups through a loopback bridge. See [docs/GAME-BRIDGE.md](docs/GAME-BRIDGE.md).
 
 ## Build (macOS)

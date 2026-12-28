@@ -22,7 +22,7 @@ static void usage() {
       "                        storage | controllers | about | achievements | social | profile | store |\n"
       "                        product | product-buy | game | game-achievements | game-boards |\n"
       "                        game-notes | game-servers | inbox | downloads | saver | jellyfin[-...] |\n"
-      "                        chiaki[-...] | orbit[-...]\n"
+      "                        chiaki[-...] | orbit[-...] | low-power[-about | -game]\n"
       "  --press a,b,x,right   scripted inputs, with --demo or --dev: up down left right a b x y lb rb start home,\n"
       "                        wait:SECS, settle (loading, installs and games are done),\n"
       "                        type:TEXT (into the on-screen keyboard), shot:FILE.png,\n"

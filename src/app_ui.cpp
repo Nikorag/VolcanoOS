@@ -490,7 +490,25 @@ void App::drawTopBar(double now) {
     rx -= 26;
     gfx_.ring(rx, cy, 14, 3, theme::line);
     gfx_.arc(rx, cy, 14, 3, -1.5708f, -1.5708f + 6.2831f * std::max(0.03f, jobs.front()->fraction()), theme::magma);
+    rx -= 14;
   }
+  drawPowerBadge(rx - 24, cy, now);
+}
+
+// Stays up while the power is a problem; Settings > System explains it.
+float App::drawPowerBadge(float right, float cy, double now) {
+  const PowerWatch::Level l = power_.level(now);
+  if (l == PowerWatch::Level::Fine) return right;
+  const Color c = l == PowerWatch::Level::Low ? theme::err : theme::warn;
+  const TextStyle t = head(17, c, 0);
+  const std::string s = l == PowerWatch::Level::Low ? "Low power" : "Weak power";
+  const Vec2 m = gfx_.measure(s, t);
+  const float w = 40 + m.x + 18, x = right - w;
+  gfx_.rrect(x, cy - 20, w, 40, 20, Color(28, 22, 19, 215));
+  gfx_.rrectLine(x, cy - 20, w, 40, 20, 1.4f, c);
+  ui::icon(gfx_, ui::Icon::Bolt, x + 23, cy, 22, c);
+  gfx_.text(s, x + 40, cy - m.y / 2, t);
+  return x - 24;
 }
 
 // Header for full-screen sub-pages: logo and title on the left, clock and avatar on the right.
@@ -515,6 +533,7 @@ void App::drawTitleBar(const std::string& title) {
   const std::string clock = clockText();
   rx -= gfx_.measure(clock, c).x;
   gfx_.text(clock, rx, cy - gfx_.measure(clock, c).y / 2, c);
+  drawPowerBadge(rx - 28, cy, nowSeconds());
 }
 
 void App::drawSystem(double now) {

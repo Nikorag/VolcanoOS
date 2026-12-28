@@ -1,6 +1,7 @@
 #include "sysctl.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -127,12 +128,20 @@ class SystemSysCtl : public SysCtl {
     std::error_code ec;
     for (auto& d : fs::directory_iterator("/sys/class/hwmon", ec)) {
       if (std::string f = slurp(d.path() / "fan1_input"); !f.empty()) s.fanRpm = std::atoi(f.c_str());
-      if (slurp(d.path() / "name") == "rpi_volt" && slurp(d.path() / "in0_lcrit_alarm") == "1") s.lowVoltage = true;
     }
+    s.power = power();
+    s.powerDropped = dropped_;
     return s;
   }
 
+  PowerState power() override {
+    const PowerState p = readPower();
+    if (p.low) dropped_ = true;
+    return p;
+  }
+
  private:
+  std::atomic<bool> dropped_{false};
   static NetOp done(const CmdResult& r, const char* what) {
     if (r.code == 0) return good();
     logf("%s: %d %s", what, r.code, firstLine(r.out).c_str());
@@ -197,10 +206,15 @@ class DemoSysCtl : public SysCtl {
     s.memTotal = 8ull << 30;
     s.memUsed = 1900ull << 20;
     s.uptime = 3 * 3600 + 12 * 60;
+    s.power = power();
+    s.powerDropped = s.power.low;
     return s;
   }
+  PowerState power() override { return lowPower_ ? PowerState{true, true, 1500} : PowerState{true, false, 5000}; }
+  explicit DemoSysCtl(bool lowPower) : lowPower_(lowPower) {}
 
  private:
+  bool lowPower_;
   std::mutex m_;
   AudioState a_{true, 60, false, {{46, "HDMI (Living room TV)", true}, {52, "USB Headset", false}, {61, "WH-1000XM4", false}}};
   std::string tz_ = "Europe/London";
@@ -208,8 +222,49 @@ class DemoSysCtl : public SysCtl {
 
 }  // namespace
 
-std::unique_ptr<SysCtl> createSysCtl(bool demo) {
-  if (demo) return std::make_unique<DemoSysCtl>();
+PowerState readPower(const fs::path& root) {
+  PowerState s;
+  s.pi = slurp(root / "proc/device-tree/model").rfind("Raspberry Pi", 0) == 0;
+  if (!s.pi) return s;
+  std::string raw;  // a big-endian 32-bit number of milliamps, put there by the Pi 5's boot firmware
+  if (readFile(root / "proc/device-tree/chosen/power/max_current", raw) && raw.size() == 4) {
+    uint32_t ma = 0;
+    for (char c : raw) ma = ma << 8 | static_cast<unsigned char>(c);
+    if (ma <= 20000) s.supplyMa = static_cast<int>(ma);
+  }
+  std::error_code ec;
+  for (fs::directory_iterator it(root / "sys/class/hwmon", ec), end; !ec && it != end; it.increment(ec))
+    if (slurp(it->path() / "name") == "rpi_volt" && slurp(it->path() / "in0_lcrit_alarm") == "1") s.low = true;
+  return s;
+}
+
+std::string supplyAdvice(const std::string& model) {
+  for (const char* five : {"Raspberry Pi 5", "Compute Module 5"})  // the 500 too
+    if (model.find(five) != std::string::npos) return "5V 5A (27W)";
+  return "5V 3A (15W)";
+}
+
+PowerWatch::Alert PowerWatch::update(const PowerState& s, double now) {
+  last_ = s;
+  if (s.low) {
+    lowAt_ = now;
+    if (now - toldLowAt_ < 600) return Alert::None;  // it tends to come and go: once is enough for a while
+    toldLowAt_ = now;
+    toldWeak_ = true;  // same advice
+    return Alert::Dropped;
+  }
+  if (!s.weakSupply() || toldWeak_) return Alert::None;
+  toldWeak_ = true;
+  return Alert::WeakSupply;
+}
+
+PowerWatch::Level PowerWatch::level(double now) const {
+  if (now - lowAt_ < 10) return Level::Low;
+  return last_.weakSupply() || now - lowAt_ < 600 ? Level::Weak : Level::Fine;
+}
+
+std::unique_ptr<SysCtl> createSysCtl(bool demo, bool demoLowPower) {
+  if (demo) return std::make_unique<DemoSysCtl>(demoLowPower);
 #ifdef __linux__
   return std::make_unique<SystemSysCtl>();
 #else

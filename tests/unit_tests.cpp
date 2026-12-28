@@ -293,10 +293,39 @@ static void godotLaunch(const fs::path& tmp) {
   EQ(withScreenSize(other, "--fullscreen", 1920, 1080), "--fullscreen"); EQ(withScreenSize(embedded, "--fullscreen", 0, 0), "--fullscreen");
 }
 
+static void powerWarning(const fs::path& tmp) {
+  const fs::path r = tmp / "pi", dt = r / "proc/device-tree", hw = r / "sys/class/hwmon";
+  auto put = [](const fs::path& p, const std::string& s) { fs::create_directories(p.parent_path()); std::ofstream(p, std::ios::binary) << s; };
+  CHECK(!readPower(r).pi);  // nothing there at all
+  put(dt / "model", std::string("Raspberry Pi 5 Model B Rev 1.2\0", 31));
+  PowerState p = readPower(r);
+  CHECK(p.pi && !p.low && !p.weakSupply()); EQ(p.supplyMa, 0);  // a Pi 4 has no max_current
+  put(dt / "chosen/power/max_current", std::string("\0\0\x05\xdc", 4));
+  put(hw / "hwmon0/name", "cpu_thermal\n"); put(hw / "hwmon1/name", "rpi_volt\n"); put(hw / "hwmon1/in0_lcrit_alarm", "0\n");
+  p = readPower(r); EQ(p.supplyMa, 1500); CHECK(p.weakSupply() && !p.low);
+  put(hw / "hwmon1/in0_lcrit_alarm", "1\n"); CHECK(readPower(r).low);
+  put(dt / "chosen/power/max_current", std::string("\0\0\x0b\xb8", 4)); p = readPower(r); EQ(p.supplyMa, 3000); CHECK(!p.weakSupply());
+  put(dt / "model", "Some other board"); p = readPower(r); CHECK(!p.pi && !p.low);
+  EQ(supplyAdvice("Raspberry Pi 5 Model B Rev 1.2"), "5V 5A (27W)"); EQ(supplyAdvice("Raspberry Pi 500 Rev 1.0"), "5V 5A (27W)"); EQ(supplyAdvice("Raspberry Pi 4 Model B"), "5V 3A (15W)");
+
+  using A = PowerWatch::Alert; using L = PowerWatch::Level;
+  const PowerState good{true, false, 5000}, weak{true, false, 1500}, low{true, true, 5000}, lowWeak{true, true, 1500};
+  PowerWatch w;
+  CHECK(w.update(good, 1) == A::None && w.level(1) == L::Fine);
+  CHECK(w.update(low, 2) == A::Dropped && w.level(2) == L::Low);
+  CHECK(w.update(low, 3) == A::None); CHECK(w.update(good, 20) == A::None && w.level(20) == L::Weak);
+  CHECK(w.update(low, 300) == A::None && w.level(300) == L::Low); CHECK(w.update(low, 603) == A::Dropped);
+  CHECK(w.update(good, 1300) == A::None && w.level(1300) == L::Fine);
+  PowerWatch v;
+  CHECK(v.update(weak, 1) == A::WeakSupply && v.level(1) == L::Weak); CHECK(v.update(weak, 5000) == A::None && v.level(5000) == L::Weak);
+  CHECK(v.update(lowWeak, 5001) == A::Dropped);
+  PowerWatch u; CHECK(u.update(lowWeak, 1) == A::Dropped); CHECK(u.update(weak, 30) == A::None);
+}
+
 int main() {
   const fs::path tmp = fs::temp_directory_path() / ("vos-tests-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(std::rand()));
   fs::create_directories(tmp);
-  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp); godotLaunch(tmp);
+  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp);
   std::error_code ec;
   fs::remove_all(tmp, ec);
   std::printf("%d checks, %d failed\n", checks, failures);

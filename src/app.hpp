@@ -182,6 +182,7 @@ class App {
   void handleControlCenter(Action a);
   void drawControlCenter(double now);
   void drawTitleBar(const std::string& title);
+  float drawPowerBadge(float right, float cy, double now);  // returns the new right edge
   void drawToasts(double now);
   void drawMenu(double now);
   void drawSession(double now);
@@ -243,6 +244,7 @@ class App {
   void closePanel(bool restoreGame = true);
   void panelAction();
   void pollInbox(double now);
+  void pollPower(double now);
   void renderOverlay(double now);
   void drawGameToasts(Gfx& g, double now);
   void drawPanel(Gfx& g, double now);
@@ -321,6 +323,10 @@ class App {
   std::vector<std::pair<std::string, std::string>> panelFriends_;
   double lastInvitePoll_ = 0, evTokens_ = 5, evLast_ = 0;
   AudioState panelAudio_;
+  PowerWatch power_;
+  std::string powerAdvice_;  // which supply this model wants
+  double powerAt_ = 0;
+  bool powerBusy_ = false, powerNone_ = false;  // a reading is on its way / this isn't a Raspberry Pi
   bool panelVolBusy_ = false, panelVolDirty_ = false;
   int inboxCount_ = 0;
   std::vector<Notification> notes_;  // what the toasts said, for the inbox
