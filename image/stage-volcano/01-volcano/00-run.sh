@@ -26,6 +26,8 @@ install -d "${ROOTFS_DIR}/etc/systemd/system-preset"
 install -m 644 files/00-volcano.preset "${ROOTFS_DIR}/etc/systemd/system-preset/00-volcano.preset"
 install -d "${ROOTFS_DIR}/etc/polkit-1/rules.d"
 install -m 644 files/50-volcano.rules "${ROOTFS_DIR}/etc/polkit-1/rules.d/50-volcano.rules"
+install -d "${ROOTFS_DIR}/etc/udev/rules.d"
+install -m 644 files/70-volcano-uinput.rules "${ROOTFS_DIR}/etc/udev/rules.d/70-volcano-uinput.rules"
 install -d "${ROOTFS_DIR}/etc/NetworkManager/conf.d"
 install -m 644 files/networkmanager-volcano.conf "${ROOTFS_DIR}/etc/NetworkManager/conf.d/volcano.conf"
 

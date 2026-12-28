@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Volcano OS web games",
-  "description": "Hides the mouse pointer until a mouse is moved.",
+  "description": "Hides the mouse pointer until a mouse is moved, and keeps the browser's own menus away.",
   "version": "1.0",
   "content_scripts": [
-    { "matches": ["<all_urls>"], "js": ["pointer.js"], "run_at": "document_start", "all_frames": true, "match_about_blank": true, "world": "MAIN" }
+    { "matches": ["<all_urls>"], "js": ["pointer.js", "game.js"], "run_at": "document_start", "all_frames": true, "match_about_blank": true, "world": "MAIN" }
   ]
 }

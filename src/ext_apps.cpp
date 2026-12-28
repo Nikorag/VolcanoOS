@@ -241,7 +241,7 @@ std::vector<ExternalApp::Step> ChiakiApp::steps() const {
   return {{"Turn on Remote Play on your PlayStation", "PS5: Settings, System, Remote Play. PS4: Settings, Remote Play Connection Settings. Keep it on the same network as this console."},
           {"Choose \"Link Device\" there", "It shows an 8-digit code that works for a few minutes."},
           {"Open chiaki-ng and pick your PlayStation", "It appears by itself when it's switched on. chiaki-ng asks for your account ID (\"Public Lookup\" finds it from your PSN name) and the code."},
-          {"To quit, or to type", "Hold Start and Select for the Volcano OS menu. Choose \"Stop playing\" twice to quit. In a text box, \"Type text\" opens the on-screen keyboard. A USB keyboard works too, and is easier for \"PSN Login\"."}};
+          {"To quit, or to type", "Hold Start and Select for the Volcano OS menu. Choose \"Stop playing\" twice to quit. In a text box, \"Type text\" opens the on-screen keyboard. \"PSN Login\" opens a web page: the left stick moves the pointer there, and when it closes, choose \"Click to Paste URL\"."}};
 }
 
 std::vector<std::pair<Action, std::string>> ChiakiApp::controls() const {

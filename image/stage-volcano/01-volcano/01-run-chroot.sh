@@ -37,6 +37,13 @@ systemctl enable NetworkManager.service bluetooth.service
 # paired by the launcher's one-off commands shows as connected but none of its buttons work.
 sed -i 's/^#* *AlwaysPairable *=.*/AlwaysPairable = true/' /etc/bluetooth/main.conf
 grep -qx 'AlwaysPairable = true' /etc/bluetooth/main.conf
+# Answer a paired controller's call at once, instead of listening for it only now and then. (It costs a little
+# power, which a console on the mains doesn't miss.)
+for kv in 'FastConnectable = true' 'AutoEnable=true'; do
+	k="${kv%%[ =]*}"
+	sed -i "s/^#* *${k} *=.*/${kv}/" /etc/bluetooth/main.conf
+	grep -qx "${kv}" /etc/bluetooth/main.conf
+done
 # Bluetooth firmware loader on Pi 3/4/Zero W (no-op elsewhere).
 systemctl enable hciuart.service 2>/dev/null || true
 
