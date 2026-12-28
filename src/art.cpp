@@ -67,6 +67,16 @@ SurfacePtr decode(const std::string& bytes) {
   return out;
 }
 
+SurfacePtr withoutColour(SurfacePtr in) {
+  SDL_Surface* s = in ? SDL_ConvertSurfaceFormat(in.get(), SDL_PIXELFORMAT_RGBA32, 0) : nullptr;
+  if (!s) return in;
+  for (int y = 0; y < s->h; ++y) {
+    auto* p = static_cast<uint8_t*>(s->pixels) + y * s->pitch;
+    for (int x = 0; x < s->w; ++x, p += 4) p[0] = p[1] = p[2] = static_cast<uint8_t>((p[0] * 54 + p[1] * 183 + p[2] * 19) >> 8);
+  }
+  return SurfacePtr(s, SDL_FreeSurface);
+}
+
 }  // namespace
 
 Art::~Art() {
@@ -74,21 +84,25 @@ Art::~Art() {
     if (img.tex) SDL_DestroyTexture(img.tex);
 }
 
-const ArtImage* Art::get(const std::string& url, int maxDim) {
+const ArtImage* Art::get(const std::string& url, int maxDim, bool grey) {
   if (url.empty()) return nullptr;
-  const std::string key = maxDim > 0 ? url + "#" + std::to_string(maxDim) : url;
+  const std::string key = (maxDim > 0 ? url + "#" + std::to_string(maxDim) : url) + (grey ? "#grey" : "");
   auto it = images_.find(key);
   if (it != images_.end()) return it->second.state == ArtImage::Ready ? &it->second : nullptr;
 
   images_[key] = ArtImage{};
   pool_.run<SurfacePtr>(
       main_,
-      [url, maxDim]() -> SurfacePtr {
+      [url, maxDim, grey]() -> SurfacePtr {
+        auto finish = [&](SurfacePtr s) {
+          s = boxShrink(s, maxDim);
+          return grey ? withoutColour(s) : s;
+        };
         fs::path p = cachePath(url);
         std::string bytes;
         if (url.rfind("file://", 0) == 0) {  // bundled artwork: read in place, never cached
           if (!readFile(url.substr(7), bytes) || bytes.empty()) return nullptr;
-          return boxShrink(decode(bytes), maxDim);
+          return finish(decode(bytes));
         }
         if (!readFile(p, bytes) || bytes.empty()) {
           HttpRequest rq;
@@ -108,7 +122,7 @@ const ArtImage* Art::get(const std::string& url, int maxDim) {
           std::error_code ec;
           fs::remove(p, ec);  // don't keep a poisoned cache entry
         }
-        return boxShrink(s, maxDim);
+        return finish(s);
       },
       [this, key](SurfacePtr s) {
         auto it = images_.find(key);

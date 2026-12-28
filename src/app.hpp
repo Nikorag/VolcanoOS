@@ -28,6 +28,7 @@
 #include "osk.hpp"
 #include "qr.hpp"
 #include "overlay.hpp"
+#include "padmouse.hpp"
 #include "pages.hpp"
 #include "prefs.hpp"
 #include "runner.hpp"
@@ -137,7 +138,7 @@ class App {
   void startSignIn();         // phone sign-in (device code); falls back to the browser flow
   void startBrowserSignIn();
   void onSignedIn(const Credentials& creds);
-  void resolveAccount();
+  void resolveAccount(bool again = false);
   void signOut();
   void refreshLibrary(bool quiet);
   void applyLibrary(std::vector<GameEntry> g);
@@ -245,6 +246,16 @@ class App {
   void panelAction();
   void pollInbox(double now);
   void pollPower(double now);
+  void pollLoginBrowser(double now);
+  void leaveLoginBrowser();
+  // The browser an app opened to sign in, while it is up: the controller is a mouse in it.
+  LoginBrowser login_;
+  VirtualMouse mouse_;
+  PadMouse padMouse_;
+  double loginCheckAt_ = 0, loginAskAt_ = 0, loginMovedAt_ = 0;
+  uint32_t loginButtons_ = 0;
+  bool loginAsking_ = false;
+  std::string loginResult_;  // the address it finished on, which the app wants pasted. Never logged: it holds a key.
   void renderOverlay(double now);
   void drawGameToasts(Gfx& g, double now);
   void drawPanel(Gfx& g, double now);
@@ -290,7 +301,12 @@ class App {
   bool signInBusy_ = false;
 
   Player player_;
-  bool offline_ = false;
+  bool offline_ = false;     // Zonto hasn't answered twice running, whatever the Wi-Fi says
+  int netFails_ = 0;
+  double reachAt_ = 0;       // when to try again; 0 = nothing to try
+  void reached();
+  void unreached();
+  void pollConnection(double now);
   bool loadingLibrary_ = false;
   std::vector<GameEntry> games_;
   std::vector<int> view_;

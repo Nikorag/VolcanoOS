@@ -524,8 +524,15 @@ void SystemPages::refreshStatus() {
   });
 }
 
+// 0 restart, 1 shut down, 2 quit to desktop, 3 reset.
+std::vector<int> SystemPages::powerButtons() const {
+  if (h_.quit) return {0, 1, 2, 3};
+  return {0, 1, 3};
+}
+
 bool SystemPages::handleAbout(Action a) {
-  constexpr int kButtons = 4;
+  const std::vector<int> buttons = powerButtons();
+  const int kButtons = static_cast<int>(buttons.size());
   if (a == Action::Left || a == Action::Right || a == Action::Up || a == Action::Down) {
     const int s = std::max(0, std::min(kButtons - 1, aSel_ + ((a == Action::Right || a == Action::Down) ? 1 : -1)));
     if (s != aSel_) {
@@ -535,18 +542,19 @@ bool SystemPages::handleAbout(Action a) {
     return false;
   }
   if (a != Action::Accept) return false;
-  if (aSel_ == 2) {
+  const int id = buttons[static_cast<size_t>(std::min(aSel_, kButtons - 1))];
+  if (id == 2) {
     if (h_.quit) h_.quit();
     return false;
   }
-  if (aSel_ == 3) {
+  if (id == 3) {
     h_.confirm("RESET THIS CONSOLE?",
                "Signs out, uninstalls every game and puts all settings back to how they started. Wi-Fi and Bluetooth stay set up, and your account keeps its library and progress.",
                "RESET", [this] { h_.resetConsole(); });
     return false;
   }
   if (!net_.canPower()) return false;
-  const bool reboot = aSel_ == 0;
+  const bool reboot = id == 0;
   h_.confirm(reboot ? "RESTART THE CONSOLE?" : "SHUT DOWN THE CONSOLE?",
              reboot ? "Any running game will be closed." : "Wait for the light to stop blinking before you unplug it.",
              reboot ? "RESTART" : "SHUT DOWN", [this, reboot] {
@@ -580,7 +588,10 @@ void SystemPages::drawAbout(double now, PadStyle st) {
     ++k;
   };
   const std::string ip = !st_.wiredIp.empty() ? st_.wiredIp : st_.wifiIp;
-  cell("Network", st_.online ? (st_.wiredConnected ? "Ethernet" : st_.ssid) : st_.supported ? "Offline" : "Managed by this computer", st_.online ? theme::ok : theme::text);
+  // Joined to a network is not the same as getting an answer over it.
+  const bool answers = !h_.reachable || h_.reachable();
+  cell("Network", st_.online ? (!answers ? "Can't reach Zonto" : st_.wiredConnected ? "Ethernet" : st_.ssid) : st_.supported ? "Offline" : "Managed by this computer",
+       !st_.online ? theme::text : answers ? theme::ok : theme::warn);
   cell("IP address", ip.empty() ? "-" : ip);
   char b[64];
   std::snprintf(b, sizeof b, "%.0f\xC2\xB0""C", stats_.cpuTemp);
@@ -611,10 +622,13 @@ void SystemPages::drawAbout(double now, PadStyle st) {
   const bool can = net_.canPower();
   static const char* titles[4] = {"Restart", "Shut down", "Quit to desktop", "Reset console"};
   static const ui::Icon icons[4] = {ui::Icon::Restart, ui::Icon::Power, ui::Icon::Quit, ui::Icon::Trash};
-  const float bw = (w - 3 * gap) / 4;
-  for (int i = 0; i < 4; ++i) {
-    const float bx = x0 + i * (bw + gap);
-    const bool on = !railFocus_ && aSel_ == i, usable = i >= 2 || can;
+  const std::vector<int> buttons = powerButtons();
+  const int n = static_cast<int>(buttons.size());
+  const float bw = (w - (n - 1) * gap) / n;
+  for (int k = 0; k < n; ++k) {
+    const int i = buttons[static_cast<size_t>(k)];
+    const float bx = x0 + k * (bw + gap);
+    const bool on = !railFocus_ && aSel_ == k, usable = i >= 2 || can;
     g_.rrect(bx, y, bw, 118, 28, Color(255, 244, 236, on ? 23 : 10));
     if (on) ui::focusRing(g_, bx, y, bw, 118, 28);
     else g_.rrectLine(bx, y, bw, 118, 28, 1.2f, theme::line);

@@ -37,6 +37,8 @@ class BrowserAppWebView : public WebView {
     std::string args = "--app=" + url + " --user-data-dir=" + profile.string() +
                        " --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required --enable-logging=stderr";
 #ifdef __linux__
+    // With no mouse plugged in Chromium tells pages there is no pointer at all, and games take the TV for a phone.
+    args += " --blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2";
     // No desktop keyring on a console: without this Chromium pops up a "choose a keyring password" dialog.
     args += " --password-store=basic";
     // Keeps the mouse pointer off the game. A Flatpak browser can't read our files; the arguments are split at spaces.
@@ -46,8 +48,6 @@ class BrowserAppWebView : public WebView {
       args += " --load-extension=" + ext;
 #endif
 #ifndef __linux__
-    // Not on Linux: the kiosk compositor (cage) already makes every window fullscreen, and
-    // asking Chromium for it as well makes the browser abort at start-up (SIGTRAP).
     if (fullscreen) args += " --start-fullscreen";
 #else
     (void)fullscreen;
@@ -57,18 +57,33 @@ class BrowserAppWebView : public WebView {
     closeAt_ = 0;
     endedEarly_ = false;
     retriedNoGpu_ = false;
+#ifdef __linux__
+    kiosk_ = !kioskAborts_;
+#endif
     exe_ = exe;
     args_ = args;
     logf("starting browser: %s %s", exeStr.c_str(), args.substr(0, args.find("--app=") + 40).c_str());
     // The URL carries a launch ticket; args are whitespace-split, which is
     // fine because Zonto play URLs never contain spaces.
-    return proc_.spawn(exe, dataDir(), args, dataDir() / "logs" / "web.log", err);
+    return proc_.spawn(exe, dataDir(), args + kioskArg(), dataDir() / "logs" / "web.log", err);
   }
   bool isOpen() override {
     int code;
     if (proc_.running() && proc_.poll(code)) {
       const double up = nowSeconds() - openedAt_;
       endedEarly_ = closeAt_ == 0 && up < 8;  // we didn't ask it to close, and it left almost immediately
+      // Some machines (a VM) have aborted when asked for a fullscreen window under cage, which kiosk mode does.
+      if (endedEarly_ && code > 128 && kiosk_) {
+        kiosk_ = false;
+        kioskAborts_ = true;
+        std::string err;
+        logf("browser crashed after %.1fs (exit %d); retrying without kiosk mode", up, code);
+        if (proc_.spawn(exe_, dataDir(), args_, dataDir() / "logs" / "web-retry.log", err)) {
+          openedAt_ = nowSeconds();
+          endedEarly_ = false;
+          return true;
+        }
+      }
       // Chromium aborting at start-up (exit by signal, e.g. 133 = SIGTRAP) is nearly always its GPU
       // process failing on a machine without a usable GL/Wayland buffer path (a VM, a missing Mesa driver).
       // Try once more with software rendering before giving up.
@@ -106,6 +121,9 @@ class BrowserAppWebView : public WebView {
   double openedAt_ = 0, closeAt_ = 0;
   bool endedEarly_ = false;
   bool retriedNoGpu_ = false;
+  // Kiosk mode is what stops Chromium showing a link's address in the corner of the screen when it is focused.
+  bool kiosk_ = false, kioskAborts_ = false;
+  const char* kioskArg() const { return kiosk_ ? " --kiosk" : ""; }
   fs::path exe_;
   std::string args_;
 

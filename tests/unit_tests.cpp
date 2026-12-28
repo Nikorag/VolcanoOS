@@ -21,6 +21,7 @@
 #include "cmd.hpp"
 #include "ini.hpp"
 #include "packages.hpp"
+#include "padmouse.hpp"
 #include "sfx.hpp"
 #include "webhost.hpp"
 #include "sha256.hpp"
@@ -322,10 +323,43 @@ static void powerWarning(const fs::path& tmp) {
   PowerWatch u; CHECK(u.update(lowWeak, 1) == A::Dropped); CHECK(u.update(weak, 30) == A::None);
 }
 
+static void padAsMouse(const fs::path& tmp) {
+  // A second of full stick crosses more than half the screen; a gentle push creeps; a resting stick is still.
+  auto travel = [](PadSticks s, double seconds, double dt) {
+    PadMouse m;
+    PadMouse::Move sum;
+    for (double t = 0; t < seconds - 1e-9; t += dt) { const auto d = m.step(s, dt); sum.dx += d.dx; sum.dy += d.dy; sum.wheel += d.wheel; }
+    return sum;
+  };
+  const auto full = travel({1, 0, 0, 0}, 1, 0.008), slow = travel({0.3f, 0, 0, 0}, 1, 0.008), rest = travel({0.1f, -0.1f, 0, 0.1f}, 5, 0.008);
+  CHECK(full.dx > 1150 && full.dx <= 1300); EQ(full.dy, 0); EQ(full.wheel, 0);
+  CHECK(slow.dx > 20 && slow.dx < 120);
+  EQ(rest.dx, 0); EQ(rest.dy, 0); EQ(rest.wheel, 0);
+  CHECK(std::abs(travel({1, 0, 0, 0}, 1, 0.03).dx - full.dx) < 40);  // the same at any frame rate
+  const auto diag = travel({-0.8f, 0.8f, 0, 0}, 1, 0.008);
+  CHECK(diag.dx < 0 && diag.dy > 0 && std::abs(diag.dx + diag.dy) <= 1);
+  CHECK(travel({0, 0, 0, 1}, 1, 0.008).wheel < -1000); CHECK(travel({0, 0, 0, -1}, 1, 0.008).wheel > 1000);
+  PadMouse hitch; CHECK(hitch.step({1, 0, 0, 0}, 3).dx < 100);  // a stall doesn't throw the pointer across the screen
+
+  const LoginBrowser b = LoginBrowser::parse("4321\n/home/v/login-profile\n");
+  EQ(b.pid, 4321); EQ(b.profile.string(), "/home/v/login-profile");
+  for (const char* bad : {"", "12", "\n/x", "1\n/x", "-5\n/x", "12\n", "12\nrelative"}) EQ(LoginBrowser::parse(bad).pid, 0);
+  LoginBrowser p; p.pid = 99; p.profile = tmp;
+  EQ(p.devToolsPort(), 0);
+  std::ofstream(tmp / "DevToolsActivePort") << "38211\n/devtools/browser/x\n";
+  EQ(p.devToolsPort(), 38211);
+
+  const std::string done = "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=v3.AbC&cid=1";
+  EQ(signInResult("[{\"url\":\"chrome://x\"},{\"url\":\"" + done + "\"}]"), done);
+  EQ(signInResult("[{\"url\":\"https://ca.account.sony.com/?redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect?code=1\"}]"), "");
+  EQ(signInResult("[{\"url\":\"https://remoteplay.dl.playstation.net/remoteplay/redirect?error=denied\"}]"), "");
+  for (const char* bad : {"", "{}", "[1]", "[{\"url\":5}]", "not json"}) EQ(signInResult(bad), "");
+}
+
 int main() {
   const fs::path tmp = fs::temp_directory_path() / ("vos-tests-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(std::rand()));
   fs::create_directories(tmp);
-  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp);
+  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp); padAsMouse(tmp);
   std::error_code ec;
   fs::remove_all(tmp, ec);
   std::printf("%d checks, %d failed\n", checks, failures);

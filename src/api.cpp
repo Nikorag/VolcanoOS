@@ -92,7 +92,10 @@ bool Api::refreshTokens(const std::string& staleAccess) const {
     cur = creds_;
   }
   if (cur.access != staleAccess) return true;  // another thread already rotated it
-  if (cur.refresh.empty()) return false;
+  if (cur.refresh.empty()) {
+    refreshUnanswered_ = false;
+    return false;
+  }
   // After a refresh with an unknown outcome, don't hammer. Never resend immediately either:
   // if the server did rotate, the old token is now a replay.
   if (nowSeconds() < nextRefreshAt_) return false;
@@ -105,7 +108,8 @@ bool Api::refreshTokens(const std::string& staleAccess) const {
   r.body = json{{"grant_type", "refresh_token"}, {"refresh_token", cur.refresh}, {"client_id", "zonto-launcher"}}.dump();
   HttpResponse res = httpRequest(r);
 
-  if (res.status == 0 || res.status >= 500) {  // outcome unknown: keep what we have, try again later
+  refreshUnanswered_ = res.status == 0 || res.status >= 500 || res.status == 429;
+  if (refreshUnanswered_) {  // outcome unknown: keep what we have, try again later
     nextRefreshAt_ = nowSeconds() + 30;
     logf("token refresh didn't complete (%s); will retry later", res.status == 0 ? res.error.c_str() : "server error");
     return false;
@@ -135,6 +139,11 @@ bool Api::refreshTokens(const std::string& staleAccess) const {
   return false;
 }
 
+bool Api::refreshUnanswered() const {
+  std::lock_guard<std::mutex> rl(refreshM_);
+  return refreshUnanswered_;
+}
+
 HttpResponse Api::call(const char* method, const std::string& path, const std::string& body) const {
   ensureFresh();
   auto send = [&] {
@@ -149,7 +158,15 @@ HttpResponse Api::call(const char* method, const std::string& path, const std::s
   const std::string used = token();
   HttpResponse res = send();
   // Expired earlier than we thought (clock skew, e.g. a Pi booting before NTP): refresh and retry once.
-  if (res.status == 401 && !used.empty() && refreshTokens(used)) res = send();
+  if (res.status == 401 && !used.empty()) {
+    if (refreshTokens(used)) {
+      res = send();
+    } else if (refreshUnanswered()) {
+      // The sign-in may be fine: the server that renews it just didn't answer. No reason to sign anybody out.
+      res = HttpResponse{};
+      res.error = "the sign-in server didn't answer";
+    }
+  }
   return res;
 }
 

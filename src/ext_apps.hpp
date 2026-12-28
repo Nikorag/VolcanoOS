@@ -62,6 +62,7 @@ class ChiakiApp : public ExternalApp {
   Info info() const override;
   std::string status() const override;
   bool ownsGuideButton() const override { return true; }  // it's the PlayStation button
+  bool signsInWithBrowser() const override { return true; }
   std::vector<std::vector<std::string>> typeSteps() const override;
 
  protected:

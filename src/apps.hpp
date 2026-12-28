@@ -103,6 +103,8 @@ class AppModule {
   // An app with no on-screen keyboard: the command that types its standard input into the focused window.
   // Not empty = the in-game menu offers "Type text".
   virtual std::vector<std::vector<std::string>> typeSteps() const { return {}; }
+  // It opens a web browser to sign in, which the player then needs a mouse for (see padmouse.hpp).
+  virtual bool signsInWithBrowser() const { return false; }
   // Short line for the in-game menu ("Episode 3 · 12:41 / 44:10").
   virtual std::string sessionStatus() const { return {}; }
 

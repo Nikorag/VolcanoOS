@@ -67,6 +67,11 @@ static fs::path computeDataDir() {
   return p;
 }
 
+bool isConsole() {
+  const char* c = std::getenv("VOS_CONSOLE");
+  return c && *c;
+}
+
 const fs::path& dataDir() {
   static fs::path p = [] {
     fs::path d = computeDataDir();

@@ -207,7 +207,8 @@ int App::run() {
     rebuildView();
   };
   sh.resetConsole = [this] { resetConsole(); };
-  sh.quit = [this] { running_ = false; };
+  if (!isConsole()) sh.quit = [this] { running_ = false; };
+  sh.reachable = [this] { return !offline_; };
   sys_ = std::make_unique<SystemPages>(gfx_, *netctl_, *sysctl_, *pool_, main_, std::move(sh));
   HubPages::Hooks hh;
   hh.toast = [this](const std::string& t, Color c) { toast(t, c, 5); };
@@ -375,7 +376,7 @@ int App::run() {
 
     // While a game has the screen, F10 (read straight from the keyboard device) opens the Volcano OS menu.
     input_.setBackgroundHotkey(!opt_.demo && sess_.kind != SessionKind::None && !windowFocused_);
-    input_.setExclusive(overlayWin_ && sess_.kind != SessionKind::None && (panel_ || osk_.isOpen()));
+    input_.setExclusive(overlayWin_ && sess_.kind != SessionKind::None && (panel_ || osk_.isOpen() || login_.pid));
     input_.update(now);
     Action a;
     while (input_.poll(a)) handleAction(a);
@@ -383,6 +384,8 @@ int App::run() {
     pollSession(now);
     pollInbox(now);
     pollPower(now);
+    pollConnection(now);
+    pollLoginBrowser(now);
     if (screen_ == Screen::App && activeApp_ && sess_.kind == SessionKind::None) activeApp_->tick(now);
 
     if (!opt_.shotPath.empty()) {
@@ -392,7 +395,9 @@ int App::run() {
     }
     const bool last_ = !opt_.shotPath.empty() && static_cast<int>(frameNo_) + 1 >= opt_.shotFrame;
     gfx_.lintStrict(last_);
-    frame(now, dt);
+    // Hidden behind the sign-in browser, a redraw waits about 100 ms for the compositor. The pointer can't.
+    const bool pointing = login_.pid && !panel_ && !osk_.isOpen() && !(overlayWin_ && overlayWin_->visible());
+    if (!pointing) frame(now, dt);
     ++frameNo_;
     if (last_) {
       if (!saveShot(opt_.shotPath)) exitCode_ = 4;
@@ -400,7 +405,8 @@ int App::run() {
     }
     if (!opt_.shotPath.empty()) SDL_Delay(12);  // nothing paces us off-screen, and animations run on real time
     // A running game doesn't need us at 60 fps.
-    if (sess_.kind != SessionKind::None) SDL_Delay((panel_ || !gameToasts_.empty()) ? 30 : 90);
+    if (pointing) SDL_Delay(8);
+    else if (sess_.kind != SessionKind::None) SDL_Delay((panel_ || !gameToasts_.empty()) ? 30 : 90);
   }
 
   // ---- teardown ----------------------------------------------------------------
@@ -601,9 +607,10 @@ void App::boot() {
   resolveAccount();
 }
 
-void App::resolveAccount() {
+// again: a retry in the background, which leaves the sign-in screen alone until there is an answer.
+void App::resolveAccount(bool again) {
   bootStatus_ = "CONNECTING";
-  if (screen_ != Screen::Home) screen_ = Screen::Boot;
+  if (screen_ != Screen::Home && !again) screen_ = Screen::Boot;
   signInBusy_ = true;
   pool_->run<Result<Player>>(
       main_, [this] { return api_.me(); },
@@ -611,7 +618,7 @@ void App::resolveAccount() {
         signInBusy_ = false;
         if (r.ok) {
           player_ = r.value;
-          offline_ = false;
+          reached();
           json j = {{"id", player_.id}, {"gamertag", player_.gamertag}, {"level", player_.level}};
           writeFileAtomic(dataDir() / "player.json", j.dump());
           screen_ = Screen::Home;
@@ -620,12 +627,13 @@ void App::resolveAccount() {
           refreshLibrary(true);
           lastInvitePoll_ = 0;
         } else if (r.unauthorized()) {
+          reached();
           tokenstore::clear();
           api_.setToken("");
           signInError_ = "YOUR SIGN-IN EXPIRED. SIGN IN AGAIN.";
           screen_ = Screen::SignIn;
           screenSince_ = nowSeconds();
-        } else if (r.offline()) {
+        } else if (r.unreachable()) {
           std::string text;
           json j;
           if (readFile(dataDir() / "player.json", text)) j = json::parse(text, nullptr, false);
@@ -633,17 +641,18 @@ void App::resolveAccount() {
             player_.id = j.value("id", int64_t(0));
             player_.gamertag = j.value("gamertag", "");
             player_.level = j.value("level", 0);
-            offline_ = true;
             screen_ = Screen::Home;
             screenSince_ = nowSeconds();
             loadCachedLibrary();
-            toast("OFFLINE. SHOWING YOUR LAST LIBRARY.", theme::warn, 6);
+            unreached();  // often just the Wi-Fi still joining: another try follows in seconds
           } else {
             signInError_ = "CAN'T REACH ZONTO. CHECK YOUR CONNECTION.";
+            if (screen_ != Screen::SignIn) screenSince_ = nowSeconds();
             screen_ = Screen::SignIn;
-            screenSince_ = nowSeconds();
+            unreached();
           }
         } else {
+          reached();
           signInError_ = upper(r.error);
           screen_ = Screen::SignIn;
           screenSince_ = nowSeconds();
@@ -726,21 +735,57 @@ void App::refreshLibrary(bool quiet) {
         loadingLibrary_ = false;
         auto& res = r.first;
         if (res.ok) {
-          offline_ = false;
+          reached();
           writeFileAtomic(dataDir() / "library.json", r.second);
           applyLibrary(std::move(res.value));
           checkAppUpdates(false);
           if (!quiet) toast("LIBRARY UP TO DATE", theme::dim, 2.5);
         } else if (res.unauthorized()) {
+          reached();
           signOut();
           signInError_ = "YOUR SIGN-IN EXPIRED. SIGN IN AGAIN.";
-        } else if (res.offline()) {
-          offline_ = true;
-          toast("OFFLINE. SHOWING YOUR LAST LIBRARY.", theme::warn, 5);
+        } else if (res.unreachable()) {
+          const bool known = offline_;
+          unreached();
+          if (!quiet && offline_ == known) toast("NO ANSWER FROM ZONTO. TRYING AGAIN SOON.", theme::warn, 4);
         } else {
+          reached();
           toast(upper(res.error), theme::err, 6);
         }
       });
+}
+
+// ---- connection -------------------------------------------------------------------
+// "Offline" means Zonto didn't answer, not that the Wi-Fi is down. One lost request proves nothing, so it takes
+// two; and it never sticks, because we keep asking until there is an answer.
+
+void App::reached() {
+  netFails_ = 0;
+  reachAt_ = 0;
+  if (!offline_) return;
+  offline_ = false;
+  logf("connection: Zonto answers again");
+  if (screen_ == Screen::Home) toast("BACK ONLINE", theme::ok, 3);
+}
+
+void App::unreached() {
+  static const double wait[] = {3, 5, 10, 20, 30};
+  ++netFails_;
+  reachAt_ = nowSeconds() + wait[std::min(netFails_, 5) - 1];
+  if (netFails_ < 2 || offline_) return;
+  offline_ = true;
+  logf("connection: no answer from Zonto");
+  if (screen_ == Screen::Home) toast("CAN'T REACH ZONTO. SHOWING YOUR LAST LIBRARY.", theme::warn, 5);
+}
+
+void App::pollConnection(double now) {
+  if (reachAt_ == 0 || now < reachAt_ || opt_.demo || !api_.hasToken()) return;
+  if (loadingLibrary_ || signInBusy_ || sess_.kind != SessionKind::None || screen_ == Screen::Boot) return;
+  const bool known = !player_.gamertag.empty();
+  if (!known && screen_ != Screen::SignIn) return;
+  reachAt_ = 0;  // set again if this try fails too
+  if (known) refreshLibrary(true);
+  else resolveAccount(true);
 }
 
 void App::applyLibrary(std::vector<GameEntry> g) {
@@ -775,6 +820,8 @@ void App::rebuildView() {
     else if (filter_ == Filter::Apps) ok = isApp;
     if (ok) view_.push_back(static_cast<int>(i));
   }
+  // What can't run on this machine goes to the end, whatever it was sorted by.
+  std::stable_partition(view_.begin(), view_.end(), [this](int i) { return primaryFor(games_[i]).kind != Kind::Unavailable; });
   sel_ = std::min(sel_, std::max(0, static_cast<int>(view_.size()) - 1));
   if (!keep.empty())
     for (size_t i = 0; i < view_.size(); ++i)
@@ -1142,6 +1189,9 @@ void App::pollSession(double now) {
 
 void App::endSession(bool crashed, int code) {
   Session s = sess_;
+  if (login_.pid) login_.close();
+  loginResult_.clear();
+  leaveLoginBrowser();
   sess_ = Session{};
   ++sessionNo_;
   logf("session ended: %s (crashed=%d code=%d)", s.slug.c_str(), crashed ? 1 : 0, code);
@@ -1236,6 +1286,7 @@ void App::handleAction(Action a) {
   // A game is running: Home opens the Volcano OS menu over it.
   if (sess_.kind != SessionKind::None) {
     if (!panel_) {
+      if (login_.pid && a != Action::Home) return;  // see pollLoginBrowser
       if (sess_.kind == SessionKind::App && a != Action::Home) {
         if (sessionApp_) sessionApp_->sessionAction(a);  // the app drives its player with the controller
         return;
@@ -1464,7 +1515,12 @@ bool App::launchApp(const AppLaunch& l) {
   }
   lastLaunchAt_ = nowSeconds();
   std::string err;
-  if (!proc_.spawnArgv(l.exe, l.workdir, l.args, dataDir() / "logs" / l.log, err, l.env)) {
+  GameProcess::Env env = l.env;
+  if (activeApp_->signsInWithBrowser()) {  // for the console's xdg-open, which passes it on to the page
+    const PadStyle st = input_.style();
+    env.push_back({"VOS_LOGIN_BROWSER", st == PadStyle::PlayStation ? "playstation" : st == PadStyle::Nintendo ? "nintendo" : "xbox"});
+  }
+  if (!proc_.spawnArgv(l.exe, l.workdir, l.args, dataDir() / "logs" / l.log, err, env)) {
     toast(err, theme::err, 7);
     return false;
   }
@@ -2010,7 +2066,10 @@ void App::pollInbox(double now) {
   if (opt_.demo || !api_.hasToken() || offline_ || player_.gamertag.empty()) return;
   if (sess_.kind == SessionKind::None && !saver_ && now - lastHello_ > 120) {
     lastHello_ = now;
-    pool_->submit([this] { api_.request("POST", "/api/presence", "{}"); });
+    pool_->run<Result<std::string>>(main_, [this] { return api_.request("POST", "/api/presence", "{}"); }, [this](Result<std::string> r) {
+      if (r.unreachable()) unreached();
+      else reached();
+    });
   }
   const bool playing = sess_.kind != SessionKind::None;
   if (now - lastInvitePoll_ < (playing ? 30 : 60)) return;
@@ -2056,12 +2115,116 @@ void App::pollPower(double now) {
       });
 }
 
+// chiaki-ng signs in to PlayStation Network in a web browser, and wants the address that ends on pasted back.
+// With only a controller that is a dead end, so while that browser is open: left stick = pointer, right stick =
+// scroll, A / X = left / right click, B = back, Y = keyboard, Start = close. The page shows the same list
+// (assets/login-browser). When the sign-in is done we close the browser and put the address on the clipboard.
+void App::pollLoginBrowser(double now) {
+  if (sess_.kind != SessionKind::App || !sessionApp_ || !sessionApp_->signsInWithBrowser()) return;
+  if (now >= loginCheckAt_) {
+    loginCheckAt_ = now + 0.4;
+    const LoginBrowser b = LoginBrowser::find();
+    if (b.pid != login_.pid) {
+      leaveLoginBrowser();
+      if (b.pid) {
+        login_ = b;
+        std::string err;
+        if (!mouse_.open(err)) logf("sign-in browser: no pointer (%s)", err.c_str());
+        else logf("sign-in browser open: the controller is a mouse");
+        loginButtons_ = ~0u;  // whatever is held now was meant for the app
+        loginMovedAt_ = now;
+        loginAskAt_ = now + 2;
+      }
+    }
+  }
+  if (!login_.pid) return;
+
+  uint32_t down = 0;
+  PadSticks s;
+  for (const Input::PadInfo& p : input_.pads()) {
+    down |= p.buttons;
+    s.lx += p.lx, s.ly += p.ly, s.rx += p.rx, s.ry += p.ry;
+  }
+  const double dt = now - loginMovedAt_;
+  loginMovedAt_ = now;
+  const bool ours = !panel_ && !osk_.isOpen();
+  if (!ours) down = 0;
+  const auto bit = [](SDL_GameControllerButton b) { return 1u << b; };
+  if (loginButtons_ == ~0u) {
+    if (down) return;
+    loginButtons_ = 0;
+  }
+  const uint32_t changed = down ^ loginButtons_;
+  loginButtons_ = down;
+  if (changed & bit(SDL_CONTROLLER_BUTTON_A)) mouse_.button(VirtualMouse::Left, down & bit(SDL_CONTROLLER_BUTTON_A));
+  if (changed & bit(SDL_CONTROLLER_BUTTON_X)) mouse_.button(VirtualMouse::Right, down & bit(SDL_CONTROLLER_BUTTON_X));
+  if (changed & bit(SDL_CONTROLLER_BUTTON_B)) mouse_.button(VirtualMouse::Back, down & bit(SDL_CONTROLLER_BUTTON_B));
+  if (!ours) return padMouse_.reset();
+  mouse_.move(padMouse_.step(s, dt));
+
+  const uint32_t up = changed & ~down;  // on release, so that the press is over before anything else gets it
+  if (up & bit(SDL_CONTROLLER_BUTTON_Y)) {
+    osk_.show("Type into the page (click a box first)", "", 256, [this](const std::string& t) {
+      typeText_ = t;
+      typeAt_ = nowSeconds() + 0.7;
+    });
+    SDL_StartTextInput();
+  } else if ((up & bit(SDL_CONTROLLER_BUTTON_START)) && !(down & bit(SDL_CONTROLLER_BUTTON_BACK)) && !(up & bit(SDL_CONTROLLER_BUTTON_BACK))) {
+    login_.close();
+  }
+
+  if (loginAsking_ || now < loginAskAt_ || !loginResult_.empty()) return;
+  loginAskAt_ = now + 0.7;
+  loginAsking_ = true;
+  pool_->run<std::string>(
+      main_, [b = login_] {
+        const int port = b.devToolsPort();
+        if (!port) return std::string();
+        HttpRequest r;
+        r.url = "http://127.0.0.1:" + std::to_string(port) + "/json/list";
+        r.timeoutSec = 3;
+        return signInResult(httpRequest(r).body);
+      },
+      [this, pid = login_.pid](std::string url) {
+        loginAsking_ = false;
+        if (url.empty() || pid != login_.pid) return;
+        logf("sign-in browser: finished");
+        loginResult_ = std::move(url);
+        login_.close();
+      });
+}
+
+void App::leaveLoginBrowser() {
+  if (!login_.pid) return;
+  login_ = LoginBrowser{};
+  mouse_.close();
+  padMouse_.reset();
+  std::error_code ec;
+  fs::remove(LoginBrowser::noteFile(), ec);
+  logf("sign-in browser closed");
+  if (loginResult_.empty()) return;
+  pool_->run<CmdResult>(
+      main_, [url = std::move(loginResult_), this, mine = sessionNo_.load()] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));  // the app has the screen again by then
+        if (sessionNo_ != mine) return CmdResult{};
+        // It stays behind to hand the text over, so it mustn't hold on to our pipe.
+        return runCmd({"sh", "-c", "exec wl-copy --type text/plain >/dev/null 2>&1"}, 10, url);
+      },
+      [](CmdResult r) {
+        if (r.code != 0) logf("sign-in browser: couldn't copy the address (%d)", r.code);
+      });
+  loginResult_.clear();
+}
+
 void App::typeIntoSession(double now) {
   if (typeText_.empty() || now < typeAt_ || osk_.isOpen() || !sessionApp_) return;
   // One short helper process per step, and none once the app has gone: if our window gets the keyboard back
   // while the helper's stand-in keyboard still exists, SDL 2 crashes on its key map.
+  // In the sign-in browser: replace what the box has.
+  using Steps = std::vector<std::vector<std::string>>;
+  const Steps page = {{"wtype", "-s", "250", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-d", "12", "-", "-s", "100"}};
   pool_->run<CmdResult>(
-      main_, [this, steps = sessionApp_->typeSteps(), text = std::move(typeText_), mine = sessionNo_.load()] {
+      main_, [this, steps = login_.pid ? page : sessionApp_->typeSteps(), text = std::move(typeText_), mine = sessionNo_.load()] {
         CmdResult r;
         for (auto& cmd : steps) {
           if (sessionNo_ != mine) break;
