@@ -39,6 +39,11 @@ class BrowserAppWebView : public WebView {
 #ifdef __linux__
     // No desktop keyring on a console: without this Chromium pops up a "choose a keyring password" dialog.
     args += " --password-store=basic";
+    // Keeps the mouse pointer off the game. A Flatpak browser can't read our files; the arguments are split at spaces.
+    const std::string ext = (assetDir() / "web-games").string();
+    std::error_code ec;
+    if (exeStr.find("/flatpak/") == std::string::npos && ext.find_first_of(" ,") == std::string::npos && fs::exists(ext + "/manifest.json", ec))
+      args += " --load-extension=" + ext;
 #endif
 #ifndef __linux__
     // Not on Linux: the kiosk compositor (cage) already makes every window fullscreen, and
