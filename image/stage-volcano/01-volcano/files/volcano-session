@@ -9,4 +9,7 @@ export VOS_OVERLAY_WINDOW=1
 export SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0
 # Libraries only for games the launcher starts: gets Godot 4.7 and older running on the current driver.
 export VOS_GAME_LIB_PATH=/opt/volcano/lib/games
+# 1080p on a 4K TV, before the launcher opens its window, and again whenever the TV comes back.
+/usr/libexec/volcano/screen
+/usr/libexec/volcano/screen --watch &
 exec /opt/volcano/bin/ZontoVolcano --fullscreen

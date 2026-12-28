@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs inside cage. On a 4K TV, use 1080p instead: a Pi often only gets 30 Hz at 4K, and four times the pixels is
+# more than its graphics chip can keep up with in games. Screens of 1080p or less are left alone, and so is a
+# larger one that doesn't offer 1080p.
+#   screen          set the mode once
+#   screen --watch  set it again each time a screen comes back: cage picks the TV's own mode whenever the TV is
+#                   switched off and on, or changes input
+
+set_mode() {
+	timeout 5 wlr-randr 2>/dev/null | awk '
+		# HDMI-A-1 "Make Model (HDMI-A-1)"
+		#   Modes:
+		#     3840x2160 px, 30.000000 Hz (preferred, current)
+		function done() {
+			if (name != "" && tooBig && best > 0) printf "%s 1920x1080@%sHz\n", name, rate
+			name = ""; tooBig = 0; best = 0; rate = ""
+		}
+		/^[^ ]/ { done(); name = $1; next }
+		$2 == "px," {
+			split($1, size, "x")
+			if (/current/ && (size[1] > 1920 || size[2] > 1080)) tooBig = 1
+			# The fastest up to 60 Hz.
+			if ($1 == "1920x1080" && $3 + 0 < 60.5 && $3 + 0 > best) { best = $3 + 0; rate = $3 }
+		}
+		END { done() }
+	' | while read -r output mode; do
+		if timeout 5 wlr-randr --output "$output" --mode "$mode" </dev/null; then
+			echo "Screen $output: using $mode"
+		else
+			echo "Screen $output: could not switch to $mode"
+		fi
+	done
+}
+
+if [ "$1" != --watch ]; then
+	set_mode
+	exit 0
+fi
+
+# Killed with the rest of the session when cage stops.
+udevadm monitor --udev --subsystem-match=drm | while read -r line; do
+	case "$line" in
+	UDEV*)
+		# cage hears of the screen at the same moment; the second try is for a TV that is slow to answer.
+		sleep 1
+		set_mode
+		sleep 3
+		set_mode
+		;;
+	esac
+done
