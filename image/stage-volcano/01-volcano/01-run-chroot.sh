@@ -48,7 +48,7 @@ if command -v update-initramfs >/dev/null 2>&1; then
 fi
 
 # Boot straight into Volcano OS on tty1 (no login prompt).
-systemctl enable volcano.service
+systemctl enable volcano.service volcano-health.service
 systemctl set-default multi-user.target
 
 # No system password anywhere: the console boots straight into the launcher and the

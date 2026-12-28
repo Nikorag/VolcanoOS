@@ -1,0 +1,10 @@
+#!/bin/sh
+# One line about power and heat every half minute: the last ones before a crash are the ones that matter.
+# throttled: 0x0 is good; bit 0 = voltage too low now, bit 16 = too low at some point since power-on.
+while :; do
+	temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
+	volts=$(vcgencmd pmic_read_adc EXT5V_V 2>/dev/null | sed -n 's/.*=\([0-9.]*\)V.*/\1/p')  # Pi 5 only
+	thr=$(vcgencmd get_throttled 2>/dev/null | sed 's/.*=//')
+	echo "temp=$((temp / 1000))C supply=${volts:-?}V throttled=${thr:-?} load=$(cut -d' ' -f1 /proc/loadavg)"
+	sleep 30
+done

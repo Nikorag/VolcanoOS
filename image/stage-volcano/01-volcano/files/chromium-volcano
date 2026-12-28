@@ -1,2 +1,4 @@
 # Sourced by /usr/bin/chromium. Chromium runs as a Wayland client of cage.
 export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ozone-platform=wayland --enable-features=UseOzonePlatform --disable-features=Translate --autoplay-policy=no-user-gesture-required --disable-infobars --noerrdialogs --password-store=basic"
+# Raspberry Pi's package keeps screen reader support on all the time, which costs busy pages about a quarter of their speed.
+CHROMIUM_FLAGS=$(echo "$CHROMIUM_FLAGS" | sed 's/--force-renderer-accessibility//g')

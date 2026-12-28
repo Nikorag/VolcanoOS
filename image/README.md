@@ -64,6 +64,8 @@ grows to fill the card on first boot.
 ## Debugging
 
     journalctl -u volcano -b        # launcher + cage output (on a USB keyboard: Ctrl+Alt+F2, log in)
+    journalctl -b -1 -e             # the end of the previous run, e.g. after the console died
+    journalctl -u volcano-health    # voltage, temperature and throttling, every half minute
     nmcli device wifi list
     bluetoothctl devices
 

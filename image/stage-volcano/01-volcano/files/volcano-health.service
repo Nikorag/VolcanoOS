@@ -1,0 +1,14 @@
+[Unit]
+Description=Volcano OS power and temperature log
+ConditionPathExists=/dev/vcio
+
+[Service]
+ExecStart=/usr/libexec/volcano/health
+DynamicUser=yes
+SupplementaryGroups=video
+Nice=10
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
