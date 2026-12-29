@@ -1,6 +1,7 @@
 #include "webhost.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "json.hpp"
@@ -90,12 +91,32 @@ const char* kBridge = R"JS((function () {
   document.addEventListener('focusin', function (ev) { if (isField(ev.target) && ev.target !== field) ask(ev.target); });
   document.addEventListener('focusout', function (ev) { if (ev.target === field && !asking) field = null; });
 
+  // Lets the app show a QR code that opens a page on the player's phone (see PhonePage). One request at a time:
+  // a stop must not overtake the start before it, which would leave the page open.
+  var saved = null, last = Promise.resolve();
+  function inTurn(what, body) {
+    var r = last.then(function () { return post(what, body); });
+    last = r.catch(function () {});
+    return r;
+  }
+  window.ZontoLauncher = window.ZontoLauncher || {};
+  window.ZontoLauncher.phoneSetup = {
+    start: function (page, onSaved) {
+      saved = onSaved;
+      return inTurn('phone', { page: page }).then(function (r) {
+        return r.json().then(function (j) { if (!r.ok) throw new Error(j.error); return j.url; });
+      });
+    },
+    stop: function () { saved = null; inTurn('phone-stop').catch(function () {}); }
+  };
+
   var es = new EventSource('/__volcano/events');
   es.onmessage = function (ev) {
     var m = JSON.parse(ev.data), at = document.activeElement;
     if (m.key === 'Enter' && isField(at)) return ask(at);
     if (m.key === 'Enter' && at && (at.textContent || '').trim() === 'Quit') return post('quit');
     if (m.key) return press(m.key);
+    if (m.saved) return saved && saved(m.saved);
     if (m.answer === asking) { asking = 0; if (typeof m.text === 'string') fill(m.text); }
   };
 })();
@@ -137,7 +158,146 @@ int hexVal(char c) {
   return -1;
 }
 
+// This device's address on the home network. Asking for a route sends nothing; it only makes the system choose.
+bool homeAddress(in_addr& out) {
+  const sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s == kBad) return false;
+  sockaddr_in to{}, me{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(9);
+  inet_pton(AF_INET, "192.0.2.1", &to.sin_addr);  // reserved for documentation: nobody's address
+  socklen_t n = sizeof me;
+  const bool ok = connect(s, reinterpret_cast<sockaddr*>(&to), sizeof to) == 0 && getsockname(s, reinterpret_cast<sockaddr*>(&me), &n) == 0;
+  closeSock(s);
+  const uint32_t a = ntohl(me.sin_addr.s_addr);
+  out = me.sin_addr;
+  return ok && (a >> 24 == 10 || a >> 20 == 0xAC1 || a >> 16 == 0xC0A8);  // private ranges only, never the open internet
+}
+
 }  // namespace
+
+std::string PhonePage::start(const std::string& page, std::function<void(const std::string&)> onSaved, std::string& err, int lifetimeMs) {
+  std::lock_guard<std::mutex> l(life_);
+  stopLocked();
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  if (!homeAddress(a.sin_addr)) {
+    err = "This console isn't connected to a home network.";
+    return {};
+  }
+  const sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
+  socklen_t n = sizeof a;
+  if (ls == kBad || bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls, 8) != 0 ||
+      getsockname(ls, reinterpret_cast<sockaddr*>(&a), &n) != 0) {
+    if (ls != kBad) closeSock(ls);
+    err = "The page for your phone could not be opened.";
+    return {};
+  }
+  token_ = randomToken(24);
+  if (token_.empty()) {
+    closeSock(ls);
+    err = "The page for your phone could not be opened.";
+    return {};
+  }
+  page_ = page;
+  onSaved_ = std::move(onSaved);
+  stop_ = false;
+  listenFd_ = static_cast<int>(ls);
+  thread_ = std::thread([this, lifetimeMs] { serve(lifetimeMs); });
+  char ip[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
+  return std::string("http://") + ip + ":" + std::to_string(ntohs(a.sin_port)) + "/?t=" + token_;
+}
+
+void PhonePage::stop() {
+  std::lock_guard<std::mutex> l(life_);
+  stopLocked();
+}
+
+void PhonePage::stopLocked() {
+  stop_ = true;
+  if (thread_.joinable()) thread_.join();
+  listenFd_ = -1;
+}
+
+void PhonePage::serve(int lifetimeMs) {
+  const sock_t ls = static_cast<sock_t>(listenFd_);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(lifetimeMs);
+  while (!stop_ && std::chrono::steady_clock::now() < until) {
+    conns_.remove_if([](Conn& c) {
+      if (!c.done) return false;
+      c.t.join();
+      return true;
+    });
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(ls, &rf);
+    timeval tv{0, 100000};
+    if (select(static_cast<int>(ls) + 1, &rf, nullptr, nullptr, &tv) <= 0) continue;
+    const sock_t c = accept(ls, nullptr, nullptr);
+    if (c == kBad) continue;
+    if (conns_.size() >= 16) {  // one phone needs two or three
+      closeSock(c);
+      continue;
+    }
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    timeval rt{3, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rt), sizeof rt);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rt), sizeof rt);
+    Conn& conn = conns_.emplace_back();
+    conn.t = std::thread([this, c, &conn] {
+      handle(static_cast<int>(c));
+      closeSock(c);
+      conn.done = true;
+    });
+  }
+  closeSock(ls);
+  for (auto& c : conns_) c.t.join();
+  conns_.clear();
+}
+
+void PhonePage::handle(int fd) {
+  static const std::string kPrivate = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n";
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  std::string req;
+  char buf[4096];
+  size_t end = std::string::npos, len = 0;
+  while (true) {
+    if (stop_ || std::chrono::steady_clock::now() > until) return;
+    // In short waits: phones open spare connections and say nothing on them, and stop() is waiting for us.
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(static_cast<sock_t>(fd), &rf);
+    timeval tv{0, 100000};
+    const int ready = select(fd + 1, &rf, nullptr, nullptr, &tv);
+    if (ready < 0) return;
+    if (ready == 0) continue;
+    const auto n = recv(static_cast<sock_t>(fd), buf, sizeof buf, 0);
+    if (n <= 0) return;
+    req.append(buf, static_cast<size_t>(n));
+    if (end == std::string::npos) {
+      end = req.find("\r\n\r\n");
+      if (end == std::string::npos) {
+        if (req.size() > 16384) return;
+        continue;
+      }
+      len = static_cast<size_t>(std::max(0, std::atoi(header(req.substr(0, end), "content-length").c_str())));
+      if (len > 65536) return reply(fd, "413 Content Too Large", "text/plain", "", kPrivate);
+    }
+    if (req.size() >= end + 4 + len) break;
+  }
+  const std::string line = req.substr(0, req.find("\r\n"));
+  if (line.rfind("GET /?t=" + token_ + " ", 0) == 0) return reply(fd, "200 OK", "text/html; charset=utf-8", page_, kPrivate);
+  if (line.rfind("POST /save?t=" + token_ + " ", 0) == 0) {
+    if (!len) return reply(fd, "400 Bad Request", "text/plain", "", kPrivate);
+    onSaved_(req.substr(end + 4, len));
+    return reply(fd, "200 OK", "application/json", R"({"ok":true})", kPrivate);
+  }
+  reply(fd, "403 Forbidden", "text/plain", "Scan the code on the TV again.", kPrivate);
+}
 
 const char* WebHost::contentType(const std::string& p) {
   static const std::pair<const char*, const char*> kTypes[] = {
@@ -219,6 +379,7 @@ void WebHost::stop() {
   stop_ = true;
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  phone_.stop();  // last: a request being answered could otherwise open it again
   if (listenFd_ >= 0) closeSock(static_cast<sock_t>(listenFd_));
   listenFd_ = -1;
 }
@@ -273,14 +434,19 @@ void WebHost::handle(int fd) {
   std::string req;
   char buf[4096];
   size_t end = std::string::npos;
-  while (req.size() < 65536) {
+  while (req.size() < 262144) {
     const auto n = recv(static_cast<sock_t>(fd), buf, sizeof buf, 0);
     if (n <= 0) return;
     req.append(buf, static_cast<size_t>(n));
     if (end == std::string::npos) end = req.find("\r\n\r\n");
-    if (end == std::string::npos) continue;
+    if (end == std::string::npos) {
+      if (req.size() > 65536) return;
+      continue;
+    }
+    // Only the page for the phone is big; everything else the app sends is a few words.
+    const size_t most = req.rfind("POST /__volcano/phone ", 0) == 0 ? 196608 : 32768;
     const size_t len = static_cast<size_t>(std::max(0, std::atoi(header(req.substr(0, end), "content-length").c_str())));
-    if (len > 32768) return reply(fd, "413 Content Too Large", "text/plain", "");
+    if (len > most) return reply(fd, "413 Content Too Large", "text/plain", "");
     if (req.size() >= end + 4 + len) break;
   }
   if (end == std::string::npos) return;
@@ -303,6 +469,17 @@ void WebHost::handle(int fd) {
       if (j.contains("title") && j["title"].is_string()) a.title = j["title"].get<std::string>().substr(0, 80);
       if (j.contains("value") && j["value"].is_string()) a.value = j["value"].get<std::string>().substr(0, 2000);
       main_.post([this, a] { if (onText) onText(a); });
+    } else if (target == "/__volcano/phone") {
+      const json j = json::parse(body, nullptr, false);
+      if (!j.is_object() || !j.contains("page") || !j["page"].is_string()) return reply(fd, "400 Bad Request", "application/json", R"({"error":"Bad request"})");
+      std::string err;
+      const std::string at = phone_.start(j["page"].get<std::string>(), [this](const std::string& b) {
+        send(json{{"saved", b}}.dump(-1, ' ', false, json::error_handler_t::replace));
+      }, err);
+      if (at.empty()) return reply(fd, "503 Service Unavailable", "application/json", json{{"error", err}}.dump());
+      return reply(fd, "200 OK", "application/json", json{{"url", at}}.dump(), "Cache-Control: no-store\r\n");
+    } else if (target == "/__volcano/phone-stop") {
+      phone_.stop();
     } else if (target == "/__volcano/quit") {
       main_.post([this] { if (onQuit) onQuit(); });
     } else {

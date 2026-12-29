@@ -197,6 +197,8 @@ class App {
   AppModule* appFor(const std::string& slug) const;
   void openApp(AppModule* app);
   bool launchApp(const AppLaunch& l);
+  void stopApp();
+  std::string appProfile_;  // the browser profile of the running app, if it runs in a browser
   void appendApps(std::vector<GameEntry>& g) const;
   void openAppMenu(const GameEntry& g);
   void uninstallApp(const std::string& slug, bool forget);
@@ -333,6 +335,9 @@ class App {
   bool ovReady_ = false;
   std::deque<GameToast> gameToasts_;
   bool panel_ = false, quitArmed_ = false;
+  bool panelSeen_ = false, panelRetried_ = false;  // the menu's window has had the keyboard / was opened twice
+  void watchPanel(double now);
+  void logSetup();
   int panelSel_ = 0;
   double panelOpened_ = 0;
   std::string gameStatus_;
@@ -354,6 +359,8 @@ class App {
   // keeps reading in the background (that is how Home works over a game), or the player's
   // presses in the game would also press buttons here. Tracked from SDL focus events.
   bool windowFocused_ = true;
+  bool covered_ = false;  // the game is over our window, going by how long showing a frame on it took
+  bool redraw_ = false;  // the hidden window needs one more frame (it was uncovered or resized)
   bool mainFocused_ = true, overlayFocused_ = false;  // windowFocused_ = either of these
   double inputGraceUntil_ = 0;  // drop non-Home input until then (just after a session or a focus change)
   double lastLaunchAt_ = 0;

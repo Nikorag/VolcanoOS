@@ -78,6 +78,6 @@ class MacOverlay : public OverlayWindow {
 
 }  // namespace
 
-std::unique_ptr<OverlayWindow> createOverlayWindow() { return std::make_unique<MacOverlay>(); }
+std::unique_ptr<OverlayWindow> createOverlayWindow(SDL_Window*) { return std::make_unique<MacOverlay>(); }
 
 }  // namespace vos

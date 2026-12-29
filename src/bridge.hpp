@@ -35,6 +35,8 @@ class GameBridge {
   // Shared by the HTTP path and the web renderer. Rejects malformed or
   // unknown event kinds; clamps lengths and strips control characters.
   static bool parse(const std::string& json, GameEvent& out);
+  // {"kind":"exit"}: the game wants to end the session (web games; parse() refuses it).
+  static bool isExit(const std::string& json);
 
  private:
   void serve();

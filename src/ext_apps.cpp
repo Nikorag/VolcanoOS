@@ -334,7 +334,7 @@ std::string OrbitApp::status() const { return flag("opened") ? "In the app" : ""
 
 std::vector<ExternalApp::Step> OrbitApp::steps() const {
   return {{"Have your details ready", "The address of your Jellyfin, Emby or Plex server, or the web address of your M3U playlist and TV guide."},
-          {"Open Orbit and go to Settings", "Add them there. The on-screen keyboard opens when you choose a box to type in."},
+          {"Open Orbit and go to Settings", "Choose Set up from your phone and scan the code to type them there, or use the on-screen keyboard here."},
           {"Watch", "In the guide, up and down change channel and left and right move through time. Back shrinks the picture into the corner and keeps it playing."},
           {"If a channel has no picture or sound", "This version plays through the web browser, which can't decode every format the Android app can, such as MPEG-2 or AC-3."}};
 }
