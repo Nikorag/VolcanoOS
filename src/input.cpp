@@ -21,13 +21,19 @@ constexpr float kStickOn = 0.55f;
 constexpr float kStickOff = 0.35f;
 constexpr double kRepeatFirst = 0.38;
 constexpr double kRepeatRate = 0.105;
-constexpr double kChordHold = 1.0;
 }  // namespace
 
 void Input::init() {
-  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");  // keep Home working while a game has focus
+  // Keep Home working while a game has focus, whatever the environment says.
+  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
+#ifdef __linux__
+  // Read controllers through the kernel (/dev/input), as games do, and not through hidraw: only there can they be
+  // kept from the game while the menu is up (see applyExclusive).
+  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_DEFAULT);
+#endif
   SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "1");
-  SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC);
+  if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) != 0) logf("controllers: %s", SDL_GetError());
+  SDL_AddEventWatch(onSdlEvent, this);
 
   // Optional community mapping database next to the binary or in the data dir.
   for (const fs::path& p : {assetDir() / "gamecontrollerdb.txt", dataDir() / "gamecontrollerdb.txt"}) {
@@ -37,6 +43,45 @@ void Input::init() {
   for (int i = 0; i < SDL_NumJoysticks(); ++i)
     if (SDL_IsGameController(i)) openPad(i);
   startKeyWatcher();
+#ifdef __linux__
+  padThread_ = std::thread([this] {
+    while (!padStop_) {
+      const bool on = padWatch_;
+      if (on) {
+        SDL_JoystickUpdate();  // locks against the main thread doing the same
+        chordPoll();
+        applyExclusive();  // here too, so that a menu slow to open doesn't let the next press through to the game
+      }
+      SDL_Delay(on ? 12 : 100);
+    }
+  });
+#endif
+}
+
+int SDLCALL Input::onSdlEvent(void* self, SDL_Event* e) {
+  Input& in = *static_cast<Input*>(self);
+  if (e->type == SDL_CONTROLLERDEVICEREMOVED) {
+    std::lock_guard<std::mutex> l(in.chordM_);
+    in.chord_.forget(e->cdevice.which);
+    return 0;
+  }
+  if (e->type != SDL_CONTROLLERBUTTONDOWN && e->type != SDL_CONTROLLERBUTTONUP) return 0;
+  const bool start = e->cbutton.button == SDL_CONTROLLER_BUTTON_START;
+  if (!start && e->cbutton.button != SDL_CONTROLLER_BUTTON_BACK) return 0;
+  std::lock_guard<std::mutex> l(in.chordM_);
+  switch (in.chord_.button(e->cbutton.which, start ? HomeChord::Button::Start : HomeChord::Button::Select,
+                           e->type == SDL_CONTROLLERBUTTONDOWN, e->cbutton.timestamp / 1000.0)) {
+    case HomeChord::Result::StartTap: in.chordQ_.push_back(Action::Start); break;
+    case HomeChord::Result::SelectTap: in.chordQ_.push_back(Action::Select); break;
+    case HomeChord::Result::Home: in.chordQ_.push_back(Action::Home); break;
+    default: break;
+  }
+  return 0;
+}
+
+void Input::chordPoll() {
+  std::lock_guard<std::mutex> l(chordM_);
+  if (chord_.poll(SDL_GetTicks() / 1000.0)) chordQ_.push_back(Action::Home);
 }
 
 #ifdef __linux__
@@ -107,6 +152,9 @@ void Input::keyWatcherMain() {}
 
 void Input::shutdown() {
   stopKeyWatcher();
+  padStop_ = true;
+  if (padThread_.joinable()) padThread_.join();
+  SDL_DelEventWatch(onSdlEvent, this);
   if (virtual_) scriptPad("unplug");
   for (auto& [id, pad] : pads_) SDL_GameControllerClose(pad);
   pads_.clear();
@@ -120,16 +168,29 @@ void Input::openPad(int index) {
     SDL_GameControllerClose(pad);
     return;
   }
-  pads_[id] = pad;
-  logf("controller connected: %s", SDL_GameControllerName(pad));
+  {
+    std::lock_guard<std::mutex> l(padsM_);
+    pads_[id] = pad;
+  }
+  const char* path = nullptr;
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+  path = SDL_GameControllerPath(pad);
+#endif
+  const char* name = SDL_GameControllerName(pad);
+  logf("controller connected: %s [%04x:%04x] %s", name ? name : "?", SDL_GameControllerGetVendor(pad),
+       SDL_GameControllerGetProduct(pad), path ? path : "");
   refreshStyle();
 }
 
 void Input::closePad(SDL_JoystickID id) {
   auto it = pads_.find(id);
   if (it == pads_.end()) return;
-  SDL_GameControllerClose(it->second);
-  pads_.erase(it);
+  logf("controller gone");
+  {
+    std::lock_guard<std::mutex> l(padsM_);
+    SDL_GameControllerClose(it->second);
+    pads_.erase(it);
+  }
   for (auto& d : dir_) d.down = false;
   axisX_ = axisY_ = 0;
   refreshStyle();
@@ -261,17 +322,7 @@ bool Input::handle(const SDL_Event& e) {
         case SDL_CONTROLLER_BUTTON_GUIDE:
           if (!guideReserved_) press(Action::Home, now);
           break;
-        case SDL_CONTROLLER_BUTTON_START:
-          startDown_ = true;
-          chordStart_ = now;
-          chordFired_ = false;
-          break;
-        case SDL_CONTROLLER_BUTTON_BACK:
-          selectDown_ = true;
-          chordStart_ = now;
-          chordFired_ = false;
-          break;
-        default: break;
+        default: break;  // Start and Select: see onSdlEvent
       }
       if (style_ == PadStyle::Keyboard) refreshStyle();
       return true;
@@ -282,15 +333,6 @@ bool Input::handle(const SDL_Event& e) {
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN: setDir(1, false, now); break;
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: setDir(2, false, now); break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: setDir(3, false, now); break;
-        case SDL_CONTROLLER_BUTTON_START:
-          // A tap (not the end of a chord) opens the menu.
-          if (!chordFired_ && !selectDown_) press(Action::Start, now);
-          startDown_ = false;
-          break;
-        case SDL_CONTROLLER_BUTTON_BACK:
-          if (!chordFired_ && !startDown_) press(Action::Select, now);
-          selectDown_ = false;
-          break;
         default: break;
       }
       return true;
@@ -333,9 +375,10 @@ bool Input::handle(const SDL_Event& e) {
 }
 
 // SDL has each controller's /dev/input/event* open; grabbing that same descriptor makes us its only reader.
-// (Controllers SDL drives through hidraw instead can't be grabbed. The console image gives no access to those.)
+// (Controllers SDL drives through hidraw instead can't be grabbed, which is why init() asks it not to.)
 void Input::applyExclusive() {
 #if defined(__linux__) && SDL_VERSION_ATLEAST(2, 24, 0)
+  std::lock_guard<std::mutex> l(padsM_);
   if (wantExclusive_ == exclusive_) return;
   for (auto& [id, pad] : pads_)
     for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; ++b)
@@ -343,6 +386,7 @@ void Input::applyExclusive() {
   std::vector<std::string> paths;
   for (auto& [id, pad] : pads_)
     if (const char* p = SDL_GameControllerPath(pad)) paths.push_back(p);
+  const bool on = wantExclusive_;
   int grabbed = 0;
   if (DIR* d = opendir("/proc/self/fd")) {
     while (dirent* e = readdir(d)) {
@@ -351,11 +395,11 @@ void Input::applyExclusive() {
       if (n <= 0) continue;
       target[n] = 0;
       for (auto& p : paths)
-        if (p == target && ioctl(std::atoi(e->d_name), EVIOCGRAB, wantExclusive_ ? 1 : 0) == 0) ++grabbed;
+        if (p == target && ioctl(std::atoi(e->d_name), EVIOCGRAB, on ? 1 : 0) == 0) ++grabbed;
     }
     closedir(d);
   }
-  exclusive_ = wantExclusive_;
+  exclusive_ = on;
   logf("controllers %s (%d)", exclusive_ ? "held for the menu" : "shared with the game again", grabbed);
 #endif
 }
@@ -392,10 +436,13 @@ void Input::update(double now) {
     }
   }
   // Start + Select held together = Home, for pads whose Guide button the OS eats.
-  if (startDown_ && selectDown_ && !chordFired_ && now - chordStart_ >= kChordHold) {
-    chordFired_ = true;
-    press(Action::Home, now);
+  chordPoll();
+  std::deque<Action> chord;
+  {
+    std::lock_guard<std::mutex> l(chordM_);
+    chord.swap(chordQ_);
   }
+  for (Action a : chord) press(a, now);
 }
 
 bool Input::poll(Action& out) {

@@ -15,6 +15,7 @@
 #include "packages.hpp"
 #include "json.hpp"
 #include "tokenstore.hpp"
+#include "webview_util.hpp"
 #include "widgets.hpp"
 
 #ifdef _WIN32
@@ -110,7 +111,9 @@ int App::run() {
 #ifdef __linux__
   // Under the console's kiosk compositor (cage) we're a Wayland client. A hint, not
   // SDL_VIDEODRIVER in the environment, so games we launch still choose for themselves.
-  if (!std::getenv("SDL_VIDEODRIVER") && std::getenv("WAYLAND_DISPLAY")) SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+  // On a desktop (the Deck's Desktop Mode) X11 comes first: only there can the in-game menu go above a game.
+  if (!std::getenv("SDL_VIDEODRIVER") && std::getenv("WAYLAND_DISPLAY"))
+    SDL_SetHint(SDL_HINT_VIDEODRIVER, isConsole() || !std::getenv("DISPLAY") ? "wayland,x11" : "x11,wayland");
 #endif
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0) {
     logf("SDL_Init: %s", SDL_GetError());
@@ -287,8 +290,11 @@ int App::run() {
   boot();
 
   double last = nowSeconds();
+  int stalls = 0;
   while (running_) {
     double now = nowSeconds();
+    if (sess_.kind != SessionKind::None && now - last > 0.4 && ++stalls <= 20)
+      logf("held up for %.0f ms during a session", (now - last) * 1000);
     float dt = static_cast<float>(std::min(0.1, now - last));
     last = now;
 
@@ -299,6 +305,8 @@ int App::run() {
         case SDL_WINDOWEVENT: {
           // The overlay (a second window on Linux) counts as "us" having the screen.
           const bool isOverlay = overlayWin_ && overlayWin_->windowId() != 0 && e.window.windowID == overlayWin_->windowId();
+          // (On a desktop. Where the menu needs the focus the game covers us completely, and that frame would hold it up.)
+          if ((e.window.event == SDL_WINDOWEVENT_EXPOSED || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) && overlayWin_ && !overlayWin_->expectsFocus()) redraw_ = true;
           if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             (isOverlay ? overlayFocused_ : mainFocused_) = false;
             const bool was = windowFocused_;
@@ -306,8 +314,10 @@ int App::run() {
             if (was && !windowFocused_) logf("launcher lost focus (session=%d)", static_cast<int>(sess_.kind));
           } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
             (isOverlay ? overlayFocused_ : mainFocused_) = true;
+            if (isOverlay && !panelSeen_ && panel_) logf("menu has the screen after %.0f ms", (now - panelOpened_) * 1000);
+            if (isOverlay) panelSeen_ = true;
             if (!windowFocused_) {
-              inputGraceUntil_ = now + 0.4;  // the press that brought us back isn't ours to act on
+              if (!isOverlay) inputGraceUntil_ = now + 0.4;  // the press that brought us back isn't ours to act on
               logf("launcher gained focus (session=%d)", static_cast<int>(sess_.kind));
             }
             windowFocused_ = true;
@@ -376,6 +386,7 @@ int App::run() {
 
     // While a game has the screen, F10 (read straight from the keyboard device) opens the Volcano OS menu.
     input_.setBackgroundHotkey(!opt_.demo && sess_.kind != SessionKind::None && !windowFocused_);
+    input_.setBackgroundPads(sess_.kind != SessionKind::None && !panelDemo_);
     input_.setExclusive(overlayWin_ && sess_.kind != SessionKind::None && (panel_ || osk_.isOpen() || login_.pid));
     input_.update(now);
     Action a;
@@ -397,7 +408,21 @@ int App::run() {
     gfx_.lintStrict(last_);
     // Hidden behind the sign-in browser, a redraw waits about 100 ms for the compositor. The pointer can't.
     const bool pointing = login_.pid && !panel_ && !osk_.isOpen() && !(overlayWin_ && overlayWin_->visible());
-    if (!pointing) frame(now, dt);
+    // Nobody can see our own window behind a game, and showing a frame on it can take the compositor a second.
+    // Only on Linux, and only if the menu has a window of its own to be drawn in.
+    bool hidden = false;
+#ifdef __linux__
+    hidden = overlayWin_ && ovReady_ && sess_.kind != SessionKind::None && (!mainFocused_ || covered_) && !panelDemo_ && !redraw_ && opt_.shotPath.empty();
+#endif
+    if (hidden && !pointing) renderOverlay(now);
+    else if (!pointing) {
+      redraw_ = false;
+      frame(now, dt);
+      // With no keyboard plugged in the console's compositor never tells us we lost the screen, but a frame on a
+      // window nobody can see takes it a second.
+      if (sess_.kind != SessionKind::None && overlayWin_ && overlayWin_->expectsFocus() && nowSeconds() - now > 0.5) covered_ = true;
+    }
+    watchPanel(now);
     ++frameNo_;
     if (last_) {
       if (!saveShot(opt_.shotPath)) exitCode_ = 4;
@@ -406,6 +431,7 @@ int App::run() {
     if (!opt_.shotPath.empty()) SDL_Delay(12);  // nothing paces us off-screen, and animations run on real time
     // A running game doesn't need us at 60 fps.
     if (pointing) SDL_Delay(8);
+    else if (hidden) SDL_Delay(panel_ || osk_.isOpen() ? 16 : 30);  // nothing is drawn: this is only how soon the menu opens
     else if (sess_.kind != SessionKind::None) SDL_Delay((panel_ || !gameToasts_.empty()) ? 30 : 90);
   }
 
@@ -1206,6 +1232,7 @@ void App::endSession(bool crashed, int code) {
   gameToasts_.clear();
   gameStatus_.clear();
   if (overlayWin_) overlayWin_->show(false);
+  if (SDL_GetWindowFlags(win_) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win_);
   SDL_RaiseWindow(win_);
 
   int minutes = static_cast<int>((nowSeconds() - s.start) / 60);
@@ -1234,9 +1261,11 @@ void App::endSession(bool crashed, int code) {
 
 void App::handleAction(Action a) {
   if (!opt_.demo && !opt_.dev) {  // (demo/screenshot runs have no real window focus to speak of)
-    // Another window (a game, the browser) has the screen: those presses are for it. The one
-    // exception is Home while a session runs, which is how the player gets back to us.
-    if (!windowFocused_ && sess_.kind != SessionKind::App && !(sess_.kind != SessionKind::None && a == Action::Home)) return;
+    // Another window (a game, the browser) has the screen: those presses are for it. The exceptions are Home
+    // while a session runs, which is how the player gets back to us, and anything once our menu or keyboard is
+    // up: not every overlay takes the keyboard focus.
+    const bool ours = sess_.kind != SessionKind::None && (a == Action::Home || panel_ || osk_.isOpen());
+    if (!windowFocused_ && sess_.kind != SessionKind::App && !ours) return;
     if (a != Action::Home && nowSeconds() < inputGraceUntil_) return;
   }
   if (saver_) {  // the press that wakes the screen does nothing else
@@ -1292,13 +1321,13 @@ void App::handleAction(Action a) {
         return;
       }
       if (a == Action::Home) {
-        logf("Home pressed during a %s session (native overlay: %s)",
-             sess_.kind == SessionKind::WebGame ? "web" : sess_.kind == SessionKind::App ? "app" : "native", overlayWin_ ? "yes" : "no");
+        logf("Home pressed during a %s session (menu: %s)",
+             sess_.kind == SessionKind::WebGame ? "web" : sess_.kind == SessionKind::App ? "app" : "native", overlayWin_ ? overlayWin_->name() : "in the launcher");
         if (!overlayWin_ && sess_.kind == SessionKind::App) {
           toast("Stopping " + sess_.name, theme::dim, 3);  // nothing can be drawn above the player here: Home leaves it
           stopAsked_ = true;  // so its exit code is not reported as a crash
           stopAskedAt_ = nowSeconds();
-          proc_.terminate();
+          stopApp();
         } else if (!overlayWin_ && sess_.kind == SessionKind::WebGame) {
           // Nothing can be drawn above a browser window here (we can't raise a window over another
           // application on Wayland), so a menu would open invisibly behind it. Home simply leaves the
@@ -1464,7 +1493,7 @@ void App::initApps() {
     if (sess_.kind != SessionKind::App) return;
     stopAsked_ = true;
     stopAskedAt_ = nowSeconds();
-    proc_.terminate();
+    stopApp();
   };
   ctx.stopping = [this] { return stopAsked_; };
   appCtx_ = std::make_unique<AppContext>(std::move(ctx));
@@ -1508,6 +1537,12 @@ void App::openApp(AppModule* app) {
   app->open();
 }
 
+// Orbit runs in a browser, which may be wrapped in a sandbox. Players are asked themselves.
+void App::stopApp() {
+  if (appProfile_.empty()) proc_.terminate();
+  else closeBrowser(proc_, appProfile_);
+}
+
 bool App::launchApp(const AppLaunch& l) {
   if (!activeApp_ || sess_.kind != SessionKind::None || proc_.running() || nowSeconds() - lastLaunchAt_ < 2) {
     logf("ignoring a second app launch");
@@ -1526,6 +1561,9 @@ bool App::launchApp(const AppLaunch& l) {
   }
   sess_ = Session{SessionKind::App, "app:" + activeApp_->info().id, l.title, nowSeconds(), nowSeconds(), true};
   sessionApp_ = activeApp_;
+  appProfile_.clear();
+  for (const std::string& arg : l.args)
+    if (arg.rfind("--user-data-dir=", 0) == 0) appProfile_ = arg.substr(16);
   input_.setGuideReserved(sessionApp_->ownsGuideButton());
   beginSession();
   input_.tick(0.4f, 60);
@@ -1894,7 +1932,8 @@ void App::handleControlCenter(Action a) {
 namespace vos {
 
 void App::initOverlay() {
-  overlayWin_ = createOverlayWindow();
+  overlayWin_ = createOverlayWindow(win_);
+  logSetup();
   if (!overlayWin_) return;
   // Match the display's aspect so the overlay isn't stretched on ultrawides.
   SDL_Rect b{0, 0, 16, 9};
@@ -1912,6 +1951,32 @@ void App::initOverlay() {
   }
 }
 
+// What a problem with controllers or the in-game menu on somebody's Steam Deck would come down to.
+void App::logSetup() {
+  SDL_version v;
+  SDL_GetVersion(&v);
+  const char* driver = SDL_GetCurrentVideoDriver();
+  SDL_RendererInfo ri{};
+  if (ren_) SDL_GetRendererInfo(ren_, &ri);
+  logf("Volcano OS " VOS_VERSION ", SDL %d.%d.%d, video %s/%s, in-game menu: %s", v.major, v.minor, v.patch, driver ? driver : "?",
+       ri.name ? ri.name : "?", overlayWin_ ? overlayWin_->name() : "in the launcher");
+#ifdef __linux__
+  for (const char* n : {"XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "GAMESCOPE_WAYLAND_DISPLAY", "SteamDeck", "SteamGamepadUI", "SteamGameId", "DISPLAY",
+                        "SDL_GAMECONTROLLER_IGNORE_DEVICES", "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD",
+                        "SDL_JOYSTICK_HIDAPI", "VOS_OVERLAY_WINDOW"})
+    if (const char* s = std::getenv(n)) logf("  %s=%.200s", n, s);
+#endif
+}
+
+// The menu's window should have the keyboard almost at once. If not it is probably behind the game, so try again.
+// (If we never lost the keyboard to the game there isn't one, and this says nothing.)
+void App::watchPanel(double now) {
+  if (!panel_ || panelSeen_ || panelRetried_ || !overlayWin_ || !overlayWin_->expectsFocus() || !overlayWin_->visible() || mainFocused_ || now - panelOpened_ < 1) return;
+  panelRetried_ = true;
+  logf("the menu didn't get the keyboard within a second; opening its window again");
+  overlayWin_->show(false);  // the next frame makes a new one
+}
+
 void App::shutdownOverlay() {
   if (ovReady_) ovGfx_.shutdown();
   ovReady_ = false;
@@ -1924,6 +1989,7 @@ void App::shutdownOverlay() {
 
 void App::beginSession() {
   stopAsked_ = false;
+  covered_ = false;
   sfx_.suspend(true);
   gameStatus_.clear();
   panel_ = false;
@@ -1955,6 +2021,7 @@ void App::openPanel() {
   panelSel_ = 0;
   quitArmed_ = false;
   panelOpened_ = nowSeconds();
+  panelSeen_ = panelRetried_ = false;
   panelFriends_.clear();
   panelAudio_ = {};
   pool_->run<AudioState>(main_, [this] { return sysctl_->audio(); }, [this](AudioState a) {
@@ -1962,6 +2029,7 @@ void App::openPanel() {
     if (a.supported && !panelAudio_.supported && panelSel_ > 0) ++panelSel_;
     panelAudio_ = std::move(a);
   });
+  input_.setExclusive(overlayWin_ != nullptr);  // now, not when the window is up
   if (!overlayWin_) {  // no native overlay: show it in the launcher window, in front of the game
     SDL_ShowWindow(win_);
     SDL_RestoreWindow(win_);
@@ -1996,7 +2064,7 @@ std::vector<App::PanelRow> App::panelRows() const {
   std::vector<PanelRow> r = {PanelRow::Resume};
   if (sess_.kind == SessionKind::App && sessionApp_ && !sessionApp_->typeSteps().empty()) r.push_back(PanelRow::Type);
   if (panelAudio_.supported) r.push_back(PanelRow::Volume);
-  if (sess_.kind != SessionKind::WebGame) r.push_back(PanelRow::Switch);
+  if (sess_.kind != SessionKind::WebGame && (!overlayWin_ || overlayWin_->canSwitch())) r.push_back(PanelRow::Switch);
   r.push_back(PanelRow::Quit);
   return r;
 }
@@ -2025,7 +2093,13 @@ void App::panelAction() {
   const std::vector<PanelRow> rows = panelRows();
   const bool native = sess_.kind != SessionKind::WebGame;
   switch (rows[std::min<size_t>(panelSel_, rows.size() - 1)]) {
-    case PanelRow::Resume: closePanel(); break;
+    case PanelRow::Resume:
+      closePanel();
+#ifdef __linux__
+      // After "Switch to Volcano OS" our window is in front of the game.
+      if (overlayWin_ && !overlayWin_->expectsFocus() && mainFocused_) SDL_MinimizeWindow(win_);
+#endif
+      break;
     case PanelRow::Type:
       // The keyboard takes the menu's place on the overlay; the text follows once that has gone.
       closePanel(false);
@@ -2042,7 +2116,9 @@ void App::panelAction() {
     case PanelRow::Switch:
       closePanel(false);  // staying in the launcher: bring it forward rather than minimising it
       SDL_ShowWindow(win_);
+      if (SDL_GetWindowFlags(win_) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win_);  // an earlier Resume put it away
       SDL_RaiseWindow(win_);
+      if (overlayWin_) overlayWin_->bringLauncherForward();
       break;
     case PanelRow::Quit:
       if (!native) {
@@ -2054,7 +2130,8 @@ void App::panelAction() {
       } else {
         stopAsked_ = true;  // so its exit code is not reported as a crash
         stopAskedAt_ = nowSeconds();
-        proc_.terminate();
+        if (sess_.kind == SessionKind::Native) proc_.terminateTree();
+        else stopApp();
         closePanel();
       }
       break;
@@ -2246,7 +2323,7 @@ void App::renderOverlay(double now) {
   while (!gameToasts_.empty() && gameToasts_.front().until < now) gameToasts_.pop_front();
   if (!overlayWin_ || !ovReady_ || panelDemo_) return;  // fallback path draws inside the launcher
   const bool keys = sess_.kind != SessionKind::None && osk_.isOpen();
-  bool want = sess_.kind != SessionKind::None && (panel_ || keys || (!gameToasts_.empty() && !overlayWin_->takesFocus()));
+  bool want = sess_.kind != SessionKind::None && (panel_ || keys || (!gameToasts_.empty() && !overlayWin_->coversGame()));
   if (!want) {
     if (overlayWin_->visible()) {
       overlayWin_->show(false);

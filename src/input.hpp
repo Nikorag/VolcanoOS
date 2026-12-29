@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include "chord.hpp"
+
 namespace vos {
 
 enum class Action {
@@ -46,6 +48,10 @@ class Input {
   // Linux: while a game owns the keyboard focus the launcher gets no key events, so F10 is read
   // straight from the keyboard devices (/dev/input) and becomes Action::Home. Only armed on request.
   void setBackgroundHotkey(bool armed) { bgArmed_ = armed; }
+
+  // Linux: while a game has the screen, watch the controllers from a thread of their own. The main loop can be
+  // held up for a second at a time by the compositor, and then a held Start + Select came and went unseen.
+  void setBackgroundPads(bool on) { padWatch_ = on; }
 
   // The running app has its own use for the Guide button: only Start + Select is Home then.
   void setGuideReserved(bool on) { guideReserved_ = on; }
@@ -95,13 +101,19 @@ class Input {
   void refreshStyle();
 
   std::map<SDL_JoystickID, SDL_GameController*> pads_;
+  std::mutex padsM_;  // held to change pads_, and to use it off the main thread
   std::deque<Action> q_;
   Held dir_[4];  // up, down, left, right
   float axisX_ = 0, axisY_ = 0;
   bool stickDown_[4] = {false, false, false, false};
-  bool startDown_ = false, selectDown_ = false;
-  double chordStart_ = 0;
-  bool chordFired_ = false;
+  // Start and Select go through SDL's event watch, which runs on whichever thread read the controller.
+  std::mutex chordM_;
+  HomeChord chord_;
+  std::deque<Action> chordQ_;
+  static int SDLCALL onSdlEvent(void* self, SDL_Event* e);
+  void chordPoll();
+  std::thread padThread_;
+  std::atomic<bool> padStop_{false}, padWatch_{false};
   void startKeyWatcher();
   void stopKeyWatcher();
   void keyWatcherMain();
@@ -109,7 +121,8 @@ class Input {
   [[maybe_unused]] std::atomic<bool> keyStop_{false};
   std::atomic<bool> bgArmed_{false};
   std::atomic<int> bgHome_{0};
-  bool guideReserved_ = false, wantExclusive_ = false, exclusive_ = false;
+  bool guideReserved_ = false;
+  std::atomic<bool> wantExclusive_{false}, exclusive_{false};
   void applyExclusive();
   int virtualIndex_ = -1;
   SDL_Joystick* virtual_ = nullptr;

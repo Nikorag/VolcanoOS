@@ -4,6 +4,9 @@
 // and turns it into the key presses the app already understands, and when a text field is chosen it asks
 // the launcher for the on-screen keyboard. Loopback only; the port is fixed because the browser keeps the
 // app's settings per address, port included.
+//
+// PhonePage is the one thing the rest of the home network can reach: a page the app asks for so its settings can be
+// typed on a phone. It has its own port, address and handler, so nothing above is reachable through it.
 #pragma once
 
 #include <atomic>
@@ -22,6 +25,34 @@ namespace vos {
 struct TextAsk {
   int id = 0;
   std::string title, value;
+};
+
+// One page on the home network, for as long as the app shows its QR code: GET / gives the page and POST /save hands its
+// body to onSaved, both only with the one-time token in the address. What passes through is sealed by the app with a
+// key that is in the QR code but never sent, so this class (and anyone listening in) sees neither key nor contents.
+class PhonePage {
+ public:
+  ~PhonePage() { stop(); }
+  // The address to open, or empty with `err` set. `onSaved` is called on another thread.
+  std::string start(const std::string& page, std::function<void(const std::string&)> onSaved, std::string& err, int lifetimeMs = 10 * 60 * 1000);
+  void stop();
+
+ private:
+  struct Conn {
+    std::thread t;
+    std::atomic<bool> done{false};
+  };
+  void serve(int lifetimeMs);
+  void handle(int fd);
+
+  std::mutex life_;  // start and stop come from different connections
+  void stopLocked();
+  std::string page_, token_;
+  std::function<void(const std::string&)> onSaved_;
+  int listenFd_ = -1;
+  std::thread thread_;
+  std::list<Conn> conns_;  // only the accept thread touches the list
+  std::atomic<bool> stop_{false};
 };
 
 class WebHost {
@@ -59,6 +90,7 @@ class WebHost {
   void send(const std::string& json);
 
   MainQueue& main_;
+  PhonePage phone_;
   fs::path root_;
   int port_ = 0;
   int listenFd_ = -1;

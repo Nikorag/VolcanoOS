@@ -20,6 +20,13 @@ bool isGodotGame(const fs::path& exe);  // the game's data is beside the program
 // `args` with the screen size added, if this is a Godot game started with --fullscreen and no size of its own.
 std::string withScreenSize(const fs::path& exe, const std::string& args, int w, int h);
 
+struct ProcInfo {
+  int pid = 0, parent = 0;
+  std::vector<std::string> args;
+};
+std::vector<ProcInfo> processList();  // Linux: everything running. Empty elsewhere.
+std::vector<int> descendants(const std::vector<ProcInfo>& all, int root);  // not root itself
+
 class GameProcess {
  public:
   GameProcess() = default;
@@ -38,7 +45,13 @@ class GameProcess {
   // Non-blocking. Returns true once the process has ended and fills exitCode.
   bool poll(int& exitCode);
   void terminate();
-  void forceKill();  // SIGKILL: for a process that ignored terminate()
+  // The same, and also for what it started: a game run by a script, or a sandbox around it (Linux; elsewhere just
+  // the process).
+  void terminateTree();
+  void forceKill();  // SIGKILL, for a process that ignored terminate(), and on Linux for all it started
+#ifndef _WIN32
+  int pid() const { return valid_ ? pid_ : 0; }
+#endif
 
  private:
   bool valid_ = false;
