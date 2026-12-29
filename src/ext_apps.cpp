@@ -71,18 +71,15 @@ void ExternalApp::sessionEnded(int code) {
   const bool early = code != 0 && !c_.stopping() && nowSeconds() - startedAt_ < 15;
   if (early) {
     std::string say;
-    if (!retried_ && recover(code, say)) {
-      retried_ = true;
+    if (recover(code, say)) {
       retryAt_ = nowSeconds() + 2.2;  // a second launch is ignored for the first two seconds
       return;
     }
     problem_ = say.empty() ? info().name + " stopped straight away (code " + std::to_string(code) + ")." : say;
     guide_ = true;
     sel_ = 0;
-    retried_ = false;
     return;
   }
-  retried_ = false;
   c_.leave();
 }
 
@@ -372,6 +369,8 @@ bool OrbitApp::start(std::string& err) {
             "--no-first-run", "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required"};
 #ifdef __linux__
   l.args.push_back("--password-store=basic");
+  // Full screen, as web games are. Without it the browser opens as an ordinary window (see webview.cpp).
+  if (kiosk_) l.args.push_back("--kiosk");
 #else
   l.args.push_back("--start-fullscreen");
 #endif
@@ -384,9 +383,17 @@ bool OrbitApp::start(std::string& err) {
 void OrbitApp::ended() { host_.stop(); }
 
 bool OrbitApp::recover(int code, std::string& say) {
-  // The browser aborting at once is nearly always its GPU process (same as for web games, see webview.cpp).
+  // The browser aborts at once on machines that can't give it a full-screen window (a VM under cage), but nearly
+  // always because of its GPU process (same as for web games, see webview.cpp). Try without each in turn.
+#ifdef __linux__
+  if (code > 128 && kiosk_ && !noGpu_) {
+    kiosk_ = false;
+    return true;
+  }
+#endif
   if (code > 128 && !noGpu_) {
     noGpu_ = true;
+    kiosk_ = true;
     return true;
   }
   say = "The browser Orbit runs in stopped straight away. Restart the console and try again.";

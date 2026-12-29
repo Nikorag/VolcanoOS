@@ -53,7 +53,6 @@ class ExternalApp : public AppModule {
   int sel_ = 0;
   std::string problem_;
   double startedAt_ = 0, retryAt_ = 0;
-  bool retried_ = false;
 };
 
 class ChiakiApp : public ExternalApp {
@@ -94,7 +93,7 @@ class OrbitApp : public ExternalApp {
 
  private:
   WebHost host_;
-  bool noGpu_ = false;
+  bool noGpu_ = false, kiosk_ = true;
 };
 
 }  // namespace vos
