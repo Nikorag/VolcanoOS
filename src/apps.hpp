@@ -109,6 +109,8 @@ class AppModule {
   // An app with no on-screen keyboard: the command that types its standard input into the focused window.
   // Not empty = the in-game menu offers "Type text".
   virtual std::vector<std::vector<std::string>> typeSteps() const { return {}; }
+  // It opens a web browser to sign in, which the player then needs a mouse for (see padmouse.hpp).
+  virtual bool signsInWithBrowser() const { return false; }
   // The app is made for a mouse: the controller works one while it runs (see pointer.hpp). Offered = only once the
   // player turns it on in the in-game menu.
   enum class PointerUse { None, Offered, On };

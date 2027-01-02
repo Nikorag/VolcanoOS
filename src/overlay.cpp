@@ -3,7 +3,7 @@
 namespace vos {
 
 #if !defined(__APPLE__) && !defined(__linux__)
-std::unique_ptr<OverlayWindow> createOverlayWindow() { return nullptr; }
+std::unique_ptr<OverlayWindow> createOverlayWindow(SDL_Window*) { return nullptr; }
 #endif
 
 }  // namespace vos

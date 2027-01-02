@@ -60,6 +60,8 @@ libva-drm2
 libva-x11-2
 libva-wayland2
 wtype
+# Hands chiaki-ng the address its web sign-in ends on.
+wl-clipboard
 
 # Video player for the Jellyfin app (driven over its JSON IPC socket by the launcher).
 mpv

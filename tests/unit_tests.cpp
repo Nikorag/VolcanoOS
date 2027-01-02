@@ -25,8 +25,14 @@
 #include "pointer.hpp"
 #include "updater.hpp"
 #include "web_util.hpp"
+#include "padmouse.hpp"
 #include "sfx.hpp"
+#include "http.hpp"
 #include "webhost.hpp"
+#include "webview_util.hpp"
+#include "bridge.hpp"
+#include "chord.hpp"
+#include "runner.hpp"
 #include "sha256.hpp"
 #include "sysctl.hpp"
 
@@ -379,6 +385,136 @@ static void systemUpdates(const fs::path& tmp) {
 #endif
 }
 
+static void phonePage() {
+  PhonePage pp;
+  std::string err;
+  std::vector<std::string> got;  // written before the reply is sent, read after it arrives
+  const std::string url = pp.start("<p>form</p>", [&](const std::string& b) { got.push_back(b); }, err, 1500);
+  if (url.empty()) { CHECK(!err.empty()); return; }  // no home network on this machine
+  auto ask = [](const std::string& method, const std::string& u, const std::string& body = {}) {
+    HttpRequest r;
+    r.method = method; r.url = u; r.body = body; r.timeoutSec = 3;
+    return httpRequest(r);
+  };
+  const std::string base = url.substr(0, url.find("/?t=")), t = url.substr(url.find("?t="));
+  EQ(ask("GET", url).body, "<p>form</p>");
+  for (const std::string& bad : {base + "/", base + "/?t=", url + "x", base + "/index.html" + t, base + "/__volcano/events" + t}) EQ(ask("GET", bad).status, 403);
+  EQ(ask("POST", base + "/save?t=nope", "x").status, 403); CHECK(got.empty());
+  CHECK(ask("POST", base + "/save" + t, std::string(70000, 'x')).status != 200); CHECK(got.empty());  // refused before it is all read
+  EQ(ask("POST", base + "/save" + t, "sealed").status, 200);
+  EQ(got.size(), size_t{1}); EQ(got.at(0), "sealed");
+  const std::string next = pp.start("two", [](const std::string&) {}, err, 1500);  // a new code ends the old one
+  EQ(ask("GET", url).status == 200, false); EQ(ask("GET", next).body, "two");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+  EQ(ask("GET", next).status, 0);  // out of time by itself
+  pp.stop(); pp.stop();
+
+  // Codes replaced and closed while phones are saving: whatever was answered "ok" was handed over, and nothing hangs.
+  std::atomic<int> saved{0}, ok{0};
+  std::atomic<bool> over{false};
+  std::mutex m;
+  std::string now;
+  std::vector<std::thread> phones;
+  for (int i = 0; i < 3; ++i)
+    phones.emplace_back([&] {
+      while (!over) {
+        std::string u;
+        { std::lock_guard<std::mutex> l(m); u = now; }
+        if (u.empty()) continue;
+        if (ask("POST", u.substr(0, u.find("/?t=")) + "/save" + u.substr(u.find("?t=")), "sealed").status == 200) ++ok;
+      }
+    });
+  for (int i = 0; i < 12; ++i) {
+    const std::string u = pp.start("p", [&](const std::string&) { ++saved; }, err, 5000);
+    { std::lock_guard<std::mutex> l(m); now = u; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    if (i % 3 == 2) pp.stop();
+  }
+  over = true;
+  for (auto& t2 : phones) t2.join();
+  pp.stop();
+  CHECK(ok > 0); CHECK(saved >= ok);
+}
+
+static void homeChord() {
+  using B = HomeChord::Button;
+  using R = HomeChord::Result;
+  const double hold = HomeChord::kHold;
+  auto is = [](R a, R b) { return a == b; };
+  {  // held: fires once, and neither release counts as a press
+    HomeChord c;
+    CHECK(is(c.button(1, B::Start, true, 10), R::None)); CHECK(!c.poll(20));
+    CHECK(is(c.button(1, B::Select, true, 20), R::None));
+    CHECK(!c.poll(20 + hold - 0.01)); CHECK(c.poll(20 + hold)); CHECK(!c.poll(25));
+    CHECK(is(c.button(1, B::Start, false, 26), R::None)); CHECK(is(c.button(1, B::Select, false, 26), R::None));
+    c.button(1, B::Start, true, 30); c.button(1, B::Select, true, 30); CHECK(c.poll(31));  // and again
+  }
+  {  // taps
+    HomeChord c;
+    c.button(1, B::Start, true, 1); CHECK(is(c.button(1, B::Start, false, 9), R::StartTap));
+    c.button(1, B::Select, true, 10); CHECK(is(c.button(1, B::Select, false, 10.1), R::SelectTap));
+    c.button(1, B::Start, true, 11); c.button(1, B::Select, true, 11);  // too short for the menu, and not a tap of either
+    CHECK(is(c.button(1, B::Start, false, 11.2), R::None)); CHECK(is(c.button(1, B::Select, false, 11.3), R::None)); CHECK(!c.poll(15));
+  }
+  {  // nobody looked until it was all over
+    HomeChord c;
+    c.button(1, B::Start, true, 1); c.button(1, B::Select, true, 1.05);
+    CHECK(is(c.button(1, B::Select, false, 1.06 + hold), R::Home)); CHECK(is(c.button(1, B::Start, false, 1.8), R::None)); CHECK(!c.poll(3));
+  }
+  {  // the same pad seen as two devices opens the menu once, not open and shut
+    HomeChord c;
+    for (int p : {1, 2}) { c.button(p, B::Start, true, 1); c.button(p, B::Select, true, 1); }
+    CHECK(c.poll(1 + hold)); CHECK(!c.poll(1 + hold + 0.5));
+    for (int p : {1, 2}) { CHECK(is(c.button(p, B::Start, false, 3), R::None)); CHECK(is(c.button(p, B::Select, false, 3), R::None)); }
+  }
+  {  // two players with a finger on one button each, and a pad pulled out mid-hold
+    HomeChord c;
+    c.button(1, B::Start, true, 1); c.button(2, B::Select, true, 1); CHECK(!c.poll(5));
+    c.button(1, B::Select, true, 6); c.forget(1); CHECK(!c.poll(9));
+  }
+}
+
+static void leavingGames() {
+  CHECK(GameBridge::isExit("{\"kind\":\"exit\"}"));
+  for (const char* no : {"", "exit", "{}", "{\"kind\":5}", "{\"kind\":\"toast\",\"title\":\"exit\"}", "[\"exit\"]"}) CHECK(!GameBridge::isExit(no));
+  GameEvent ev; CHECK(!GameBridge::parse("{\"kind\":\"exit\",\"title\":\"x\"}", ev));  // a native game's toast channel can't do it
+
+  // flatpak run: bwrap > bwrap > browser > its helpers. And the player's own browser beside it.
+  const std::string dir = "--user-data-dir=/d/web";
+  const std::vector<ProcInfo> ps = {
+      {1, 0, {"init"}}, {50, 1, {"volcano"}}, {100, 50, {"bwrap", "--args", "3", "--", "chrome", dir}}, {101, 100, {"/usr/bin/bwrap", dir}},
+      {102, 101, {"/app/chrome", "--app=x", dir}}, {103, 102, {"/app/chrome", "--type=zygote", dir}}, {104, 103, {"/app/chrome", "--type=renderer", dir}},
+      {200, 1, {"/app/chrome"}}, {201, 1, {"/app/chrome", dir}}, {105, 102, {}}};
+  EQ(descendants(ps, 100).size(), size_t{5}); EQ(descendants(ps, 104).size(), size_t{0});
+  const std::vector<int> b = browserProcesses(ps, 100, "/d/web");
+  EQ(b.size(), size_t{1}); EQ(b.at(0), 102);
+  EQ(browserProcesses(ps, 201, "/d/web").at(0), 201);  // no wrapper: the one we started
+  CHECK(browserProcesses(ps, 100, "/d/we").empty());
+  const std::vector<ProcInfo> wrapped = {{2, 1, {"bwrap", dir}}, {3, 2, {"bwrap", dir}}, {4, 3, {"/app/bin/some-launcher", dir}}, {5, 4, {"/app/chrome", dir}}, {6, 5, {"/app/chrome", "--type=gpu", dir}}};
+  EQ(browserProcesses(wrapped, 2, "/d/web").size(), size_t{1}); EQ(browserProcesses(wrapped, 2, "/d/web").at(0), 5);
+  const std::vector<ProcInfo> title = {{7, 6, {"/usr/lib/chromium/chromium --kiosk --app=x " + dir + " --lang=en"}}, {8, 7, {"/usr/lib/chromium/chromium --type=gpu " + dir}}, {6, 5, {"bwrap"}}};
+  EQ(browserProcesses(title, 6, "/d/web").size(), size_t{1}); EQ(browserProcesses(title, 6, "/d/web").at(0), 7);  // rewritten as one string
+
+  CHECK(handedOver("x\nOpening in existing browser session.\n")); CHECK(!handedOver("[1:1] ERROR: bus\n"));
+  for (bool l : {true, false}) CHECK(blinkSettings(l).find("allowScriptsToCloseWindows=true") != std::string::npos);
+  CHECK(blinkSettings(true).find(' ') == std::string::npos);  // one switch: a second would replace the first
+#ifdef __linux__
+  std::string err;
+  GameProcess p;
+  CHECK(p.spawnArgv("/bin/sh", "/tmp", {"-c", "sleep 61; true"}, fs::temp_directory_path() / "vos-tree.log", err));
+  std::vector<int> below;
+  for (int i = 0; i < 100 && below.empty(); ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); below = descendants(processList(), p.pid()); }
+  EQ(below.size(), size_t{1});
+  p.terminateTree();
+  int code = 0;
+  bool gone = false;
+  for (int i = 0; i < 100 && !gone; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); gone = p.poll(code); }
+  CHECK(gone);
+  std::string stat;  // the script's child went too (or is waiting for init to collect it)
+  CHECK(below.empty() || !readFile("/proc/" + std::to_string(below[0]) + "/stat", stat) || stat.find(") Z") != std::string::npos);
+#endif
+}
+
 static void godotLaunch(const fs::path& tmp) {
   const fs::path d = tmp / "godot";
   fs::create_directories(d);
@@ -422,10 +558,43 @@ static void powerWarning(const fs::path& tmp) {
   PowerWatch u; CHECK(u.update(lowWeak, 1) == A::Dropped); CHECK(u.update(weak, 30) == A::None);
 }
 
+static void padAsMouse(const fs::path& tmp) {
+  // A second of full stick crosses more than half the screen; a gentle push creeps; a resting stick is still.
+  auto travel = [](PadSticks s, double seconds, double dt) {
+    PadMouse m;
+    PadMouse::Move sum;
+    for (double t = 0; t < seconds - 1e-9; t += dt) { const auto d = m.step(s, dt); sum.dx += d.dx; sum.dy += d.dy; sum.wheel += d.wheel; }
+    return sum;
+  };
+  const auto full = travel({1, 0, 0, 0}, 1, 0.008), slow = travel({0.3f, 0, 0, 0}, 1, 0.008), rest = travel({0.1f, -0.1f, 0, 0.1f}, 5, 0.008);
+  CHECK(full.dx > 1150 && full.dx <= 1300); EQ(full.dy, 0); EQ(full.wheel, 0);
+  CHECK(slow.dx > 20 && slow.dx < 120);
+  EQ(rest.dx, 0); EQ(rest.dy, 0); EQ(rest.wheel, 0);
+  CHECK(std::abs(travel({1, 0, 0, 0}, 1, 0.03).dx - full.dx) < 40);  // the same at any frame rate
+  const auto diag = travel({-0.8f, 0.8f, 0, 0}, 1, 0.008);
+  CHECK(diag.dx < 0 && diag.dy > 0 && std::abs(diag.dx + diag.dy) <= 1);
+  CHECK(travel({0, 0, 0, 1}, 1, 0.008).wheel < -1000); CHECK(travel({0, 0, 0, -1}, 1, 0.008).wheel > 1000);
+  PadMouse hitch; CHECK(hitch.step({1, 0, 0, 0}, 3).dx < 100);  // a stall doesn't throw the pointer across the screen
+
+  const LoginBrowser b = LoginBrowser::parse("4321\n/home/v/login-profile\n");
+  EQ(b.pid, 4321); EQ(b.profile.string(), "/home/v/login-profile");
+  for (const char* bad : {"", "12", "\n/x", "1\n/x", "-5\n/x", "12\n", "12\nrelative"}) EQ(LoginBrowser::parse(bad).pid, 0);
+  LoginBrowser p; p.pid = 99; p.profile = tmp;
+  EQ(p.devToolsPort(), 0);
+  std::ofstream(tmp / "DevToolsActivePort") << "38211\n/devtools/browser/x\n";
+  EQ(p.devToolsPort(), 38211);
+
+  const std::string done = "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=v3.AbC&cid=1";
+  EQ(signInResult("[{\"url\":\"chrome://x\"},{\"url\":\"" + done + "\"}]"), done);
+  EQ(signInResult("[{\"url\":\"https://ca.account.sony.com/?redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect?code=1\"}]"), "");
+  EQ(signInResult("[{\"url\":\"https://remoteplay.dl.playstation.net/remoteplay/redirect?error=denied\"}]"), "");
+  for (const char* bad : {"", "{}", "[1]", "[{\"url\":5}]", "not json"}) EQ(signInResult(bad), "");
+}
+
 int main() {
   const fs::path tmp = fs::temp_directory_path() / ("vos-tests-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(std::rand()));
   fs::create_directories(tmp);
-  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); webApps(); systemUpdates(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp);
+  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); webApps(); systemUpdates(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp); padAsMouse(tmp); phonePage(); homeChord(); leavingGames();
   std::error_code ec;
   fs::remove_all(tmp, ec);
   std::printf("%d checks, %d failed\n", checks, failures);

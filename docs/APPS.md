@@ -99,6 +99,8 @@ Orbit's browser build can't play everything its Android app can: MPEG-2 video an
 
 `src/webhost.*` serves the site on `localhost:47831` (this device only) and adds a small script that turns controller presses into the keys Orbit expects. The port is fixed because the browser files Orbit's settings under it. The browser's cross-site check is switched off for Orbit's own profile, because playlists and media servers rarely allow web pages to read them; the page can't load code from anywhere else.
 
+**Set up from your phone.** Orbit's Settings offers a QR code that opens a form on the player's phone (`window.ZontoLauncher.phoneSetup`, added by the same script). While the code is on screen, and for ten minutes at most, `PhonePage` serves that one page on the console's home-network address, on a port and handler of its own: Orbit's files and the controller script stay on `localhost`. The address holds a one-time token, and Orbit seals what is typed with a key that is in the QR code but never sent. Orbit closes the page after the first save.
+
 ### Websites: Genki Arcade, Netflix, Prime Video, Disney+ (`src/web_apps.*`)
 
 Each opens in its own Chromium profile, in a window without an address bar, with the controller as a mouse. They are entries in `SiteApp::sites()`, so another site is a few lines there and a picture in `assets/apps`.

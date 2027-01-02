@@ -22,6 +22,7 @@ struct Result {
   T value{};
   bool unauthorized() const { return status == 401; }
   bool offline() const { return status == 0; }
+  bool unreachable() const { return status == 0 || status >= 500; }  // no answer, or Zonto itself is down
 };
 
 struct Player {
@@ -112,6 +113,8 @@ class Api {
   mutable Credentials creds_;
   mutable std::mutex refreshM_;       // one refresh at a time: tokens are single-use
   mutable double nextRefreshAt_ = 0;  // back-off after a refresh whose outcome is unknown
+  mutable bool refreshUnanswered_ = false;  // that outcome is still unknown
+  bool refreshUnanswered() const;
 };
 
 }  // namespace vos

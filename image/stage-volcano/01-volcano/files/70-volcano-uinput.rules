@@ -1,2 +1,3 @@
-# The launcher (user "volcano", group input) works a mouse with the controller in apps that need one: src/pointer.cpp.
+# Lets the launcher (group input) make a mouse out of a controller, for apps that need one (src/pointer.cpp) and for
+# chiaki-ng's sign-in browser (src/padmouse.cpp).
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"

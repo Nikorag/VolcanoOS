@@ -7,6 +7,7 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 
+#include "bridge.hpp"
 #include "webview.hpp"
 
 @interface VOSWebController : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, WKScriptMessageHandler>
@@ -20,7 +21,20 @@
 @implementation VOSWebController
 
 - (void)userContentController:(WKUserContentController*)ucc didReceiveScriptMessage:(WKScriptMessage*)message {
-  if (self.onMessage && [message.body isKindOfClass:[NSString class]]) self.onMessage(message.body);
+  if (![message.body isKindOfClass:[NSString class]]) return;
+  if (vos::GameBridge::isExit([message.body UTF8String] ?: "")) return [self exitGame];
+  if (self.onMessage) self.onMessage(message.body);
+}
+
+// The game asked to leave. Not from inside its own message: closing takes the page away.
+- (void)exitGame {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (self.isOpen) [self.window close];
+  });
+}
+
+- (void)webViewDidClose:(WKWebView*)webView {
+  [self exitGame];
 }
 
 - (void)teardown {
@@ -94,14 +108,17 @@ namespace vos {
 namespace {
 
 // Gives the page a tiny, text-only API to talk to the launcher overlay:
-//   ZontoLauncher.notify({title, body}), .achievement(name, description), .setStatus(text)
+//   ZontoLauncher.notify({title, body}), .achievement(name, description), .setStatus(text), .exit()
+// window.close() does the same as exit(): WebKit otherwise refuses it once a page has moved on from its first address.
 NSString* bridgeScript() {
-  return @"(function(){if(window.ZontoLauncher)return;"
+  return @"(function(){var z=window.ZontoLauncher=window.ZontoLauncher||{};if(z.exit)return;"  // another script may have been here first
           "function post(o){try{window.webkit.messageHandlers.zonto.postMessage(JSON.stringify(o));}catch(e){}}"
-          "window.ZontoLauncher={available:true,version:'" VOS_VERSION "',"
+          "Object.assign(z,{available:true,version:'" VOS_VERSION "',"
           "notify:function(o){o=o||{};post({kind:'toast',title:o.title,body:o.body});},"
           "achievement:function(n,d){post({kind:'achievement',title:n,body:d||''});},"
-          "setStatus:function(t){post({kind:'status',body:String(t||'')});}};"
+          "setStatus:function(t){post({kind:'status',body:String(t||'')});},"
+          "exit:function(){post({kind:'exit'});}});"
+          "window.close=function(){z.exit();};"
           "try{window.dispatchEvent(new Event('zontolauncher'));}catch(e){}})();";
 }
 

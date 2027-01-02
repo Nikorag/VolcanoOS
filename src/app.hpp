@@ -28,6 +28,7 @@
 #include "osk.hpp"
 #include "qr.hpp"
 #include "overlay.hpp"
+#include "padmouse.hpp"
 #include "pages.hpp"
 #include "pointer.hpp"
 #include "prefs.hpp"
@@ -139,7 +140,7 @@ class App {
   void startSignIn();         // phone sign-in (device code); falls back to the browser flow
   void startBrowserSignIn();
   void onSignedIn(const Credentials& creds);
-  void resolveAccount();
+  void resolveAccount(bool again = false);
   void signOut();
   void refreshLibrary(bool quiet);
   void applyLibrary(std::vector<GameEntry> g);
@@ -203,6 +204,8 @@ class App {
   void showApp(AppModule* app);  // its screen, and where leaving it goes
   void leaveApp();
   bool launchApp(const AppLaunch& l);
+  void stopApp();
+  std::string appProfile_;  // the browser profile of the running app, if it runs in a browser
   void appendApps(std::vector<GameEntry>& g) const;
   void openAppMenu(const GameEntry& g);
   void uninstallApp(const std::string& slug, bool forget);
@@ -258,6 +261,16 @@ class App {
   void panelAction();
   void pollInbox(double now);
   void pollPower(double now);
+  void pollLoginBrowser(double now);
+  void leaveLoginBrowser();
+  // The browser an app opened to sign in, while it is up: the controller is a mouse in it.
+  LoginBrowser login_;
+  VirtualMouse mouse_;
+  PadMouse padMouse_;
+  double loginCheckAt_ = 0, loginAskAt_ = 0, loginMovedAt_ = 0;
+  uint32_t loginButtons_ = 0;
+  bool loginAsking_ = false;
+  std::string loginResult_;  // the address it finished on, which the app wants pasted. Never logged: it holds a key.
   void renderOverlay(double now);
   void drawGameToasts(Gfx& g, double now);
   void drawPanel(Gfx& g, double now);
@@ -307,7 +320,12 @@ class App {
   bool signInBusy_ = false;
 
   Player player_;
-  bool offline_ = false;
+  bool offline_ = false;     // Zonto hasn't answered twice running, whatever the Wi-Fi says
+  int netFails_ = 0;
+  double reachAt_ = 0;       // when to try again; 0 = nothing to try
+  void reached();
+  void unreached();
+  void pollConnection(double now);
   bool loadingLibrary_ = false;
   std::vector<GameEntry> games_;
   std::vector<int> view_;
@@ -334,6 +352,9 @@ class App {
   bool ovReady_ = false;
   std::deque<GameToast> gameToasts_;
   bool panel_ = false, quitArmed_ = false;
+  bool panelSeen_ = false, panelRetried_ = false;  // the menu's window has had the keyboard / was opened twice
+  void watchPanel(double now);
+  void logSetup();
   int panelSel_ = 0;
   double panelOpened_ = 0;
   std::string gameStatus_;
@@ -355,6 +376,8 @@ class App {
   // keeps reading in the background (that is how Home works over a game), or the player's
   // presses in the game would also press buttons here. Tracked from SDL focus events.
   bool windowFocused_ = true;
+  bool covered_ = false;  // the game is over our window, going by how long showing a frame on it took
+  bool redraw_ = false;  // the hidden window needs one more frame (it was uncovered or resized)
   bool mainFocused_ = true, overlayFocused_ = false;  // windowFocused_ = either of these
   double inputGraceUntil_ = 0;  // drop non-Home input until then (just after a session or a focus change)
   double lastLaunchAt_ = 0;

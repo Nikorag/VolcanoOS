@@ -14,12 +14,12 @@
 - **Downloads:** a queue with progress, speed and cancel, plus every update that's waiting. Checks for free space first.
 - **Settings:** Wi-Fi, Bluetooth, sound (volume, mute, output device), display (screensaver, reduced motion, clock, time zone), storage per game, a live controller tester, system health, restart / shut down, and factory reset.
 - **Console manners:** screensaver, interface sounds, vibration, pinned games, offline mode, volume in the in-game menu.
-- **Controller first**: stick + d-pad repeat, haptic ticks, keyboard fallback. `Start+Select` (or Guide) = Home: leaves a web game, or offers to quit a native one.
+- **Controller first**: stick + d-pad repeat, haptic ticks, keyboard fallback. Holding `Start+Select` for just over half a second (or Guide) = Home: opens the Volcano OS menu over a web or native game.
 
 - **Updates itself:** the console looks for new releases of Volcano OS twice a day and installs them from Settings > System, without flashing the card. See [Releasing an update](#releasing-an-update).
 - **Apps:** a small framework (`src/apps.hpp`) lets self-contained apps sit beside games on Home (the **Apps** tab). The first is a native **Jellyfin** client: Quick Connect or password sign-in, Continue watching / Next up / libraries / search, show and season pages, resume and watched sync, played through `mpv`. See [docs/APPS.md](docs/APPS.md).
 - **Apps you can add**, from **Apps** in the menu (Start). Only the ones you add are on Home:
-  - **chiaki-ng** (PlayStation Remote Play) and **Orbit** (live TV and media servers), straight from their own projects' releases, checksum verified. Neither is bundled.
+  - **chiaki-ng** (PlayStation Remote Play) and **Orbit** (live TV and media servers), straight from their own projects' releases, checksum verified. Neither is bundled. chiaki-ng's web sign-in works with only a controller (`src/padmouse.hpp`).
   - **Genki Arcade**: another console's picture through a ShadowCast, with the camera and microphone already allowed.
   - **RomM**: your own game collection. Enter the server's address once, and your account if you want to be signed in each time.
   - **Netflix**, **Prime Video** and **Disney+**: their websites, with the controller as a mouse.
@@ -73,10 +73,12 @@ A portable build for the Steam Deck (and any x86_64 Linux desktop):
 - **Web games and sign-in fallback** open in a Chromium-family browser: install *Chromium* from Discover (Flatpak). The launcher finds Flatpak browsers automatically.
 - Native games need `linux/x86_64` builds on Zonto (no Proton).
 - **Menu from a game with a keyboard (console image):** press F10 while a game is open.
-- **Leaving a game:** hold Start + Select (Menu + View on the Deck). A web game closes straight away; a native game opens the Volcano OS menu in front of it (Resume / back to Volcano OS / quit).
-- **Troubleshooting:** the launcher keeps a log at `~/.local/share/zonto/volcanoos/logs/volcano.log` (the previous run in `volcano.log.1`), and the browser's output in `web.log` next to it.
+- **Leaving a game:** hold Start + Select (Menu + View on the Deck) for just over half a second. The Volcano OS menu opens in front of the game, web or native, with Resume and Quit. While it is open the game doesn't see the controller. A game's own Exit works too.
+- **Desktop Mode:** start Volcano OS from Steam there as well. Outside Steam the Deck's controls act as a mouse and keyboard, so there may be no controller for the launcher to read.
+- **How the menu gets on top:** Gaming Mode shows the newest window of a program, so the menu is a new window each time; on a desktop it is one the window manager leaves on top. `VOS_OVERLAY_WINDOW=0` turns this off (see `src/overlay_sdl.cpp`).
+- **Troubleshooting:** the launcher keeps a log at `~/.local/share/zonto/volcanoos/logs/volcano.log` (the previous run in `volcano.log.1`), and the browser's output in `web.log` next to it. After a session in which the menu misbehaved, look for `controller connected`, `Home pressed`, `menu window open`, `menu has the screen`, `controllers held` and `held up for`.
 
-It is built on Debian bookworm so it runs against any newer glibc, including SteamOS's. It has not been run on a real Deck yet; the AppImage was checked in a clean container (libraries bundled, fonts present, renders a frame at 1280x800).
+It is built on Debian bookworm so it runs against any newer glibc, including SteamOS's. The in-game menu was tested with a virtual controller in containers (arm64, software graphics), under the Deck's own compositor (gamescope, in its Steam mode) and under KDE's, over a small native game and Chromium. This version has not been run on a real Deck yet.
 
 ## Status
 - **macOS:** developed here; every flow above was run end to end against a local Zonto-Hub.

@@ -17,6 +17,7 @@
 #include "web_apps.hpp"
 #include "json.hpp"
 #include "tokenstore.hpp"
+#include "webview_util.hpp"
 #include "widgets.hpp"
 
 #ifdef _WIN32
@@ -112,7 +113,9 @@ int App::run() {
 #ifdef __linux__
   // Under the console's kiosk compositor (cage) we're a Wayland client. A hint, not
   // SDL_VIDEODRIVER in the environment, so games we launch still choose for themselves.
-  if (!std::getenv("SDL_VIDEODRIVER") && std::getenv("WAYLAND_DISPLAY")) SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+  // On a desktop (the Deck's Desktop Mode) X11 comes first: only there can the in-game menu go above a game.
+  if (!std::getenv("SDL_VIDEODRIVER") && std::getenv("WAYLAND_DISPLAY"))
+    SDL_SetHint(SDL_HINT_VIDEODRIVER, isConsole() || !std::getenv("DISPLAY") ? "wayland,x11" : "x11,wayland");
 #endif
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0) {
     logf("SDL_Init: %s", SDL_GetError());
@@ -209,7 +212,8 @@ int App::run() {
     rebuildView();
   };
   sh.resetConsole = [this] { resetConsole(); };
-  sh.quit = [this] { running_ = false; };
+  if (!isConsole()) sh.quit = [this] { running_ = false; };
+  sh.reachable = [this] { return !offline_; };
   updater_ = std::make_unique<Updater>(*pool_, main_, opt_.demo);
   sh.updater = updater_.get();
   sh.restartUpdated = [this] {
@@ -302,8 +306,11 @@ int App::run() {
   boot();
 
   double last = nowSeconds();
+  int stalls = 0;
   while (running_) {
     double now = nowSeconds();
+    if (sess_.kind != SessionKind::None && now - last > 0.4 && ++stalls <= 20)
+      logf("held up for %.0f ms during a session", (now - last) * 1000);
     float dt = static_cast<float>(std::min(0.1, now - last));
     last = now;
 
@@ -314,6 +321,8 @@ int App::run() {
         case SDL_WINDOWEVENT: {
           // The overlay (a second window on Linux) counts as "us" having the screen.
           const bool isOverlay = overlayWin_ && overlayWin_->windowId() != 0 && e.window.windowID == overlayWin_->windowId();
+          // (On a desktop. Where the menu needs the focus the game covers us completely, and that frame would hold it up.)
+          if ((e.window.event == SDL_WINDOWEVENT_EXPOSED || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) && overlayWin_ && !overlayWin_->expectsFocus()) redraw_ = true;
           if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             (isOverlay ? overlayFocused_ : mainFocused_) = false;
             const bool was = windowFocused_;
@@ -321,8 +330,10 @@ int App::run() {
             if (was && !windowFocused_) logf("launcher lost focus (session=%d)", static_cast<int>(sess_.kind));
           } else if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
             (isOverlay ? overlayFocused_ : mainFocused_) = true;
+            if (isOverlay && !panelSeen_ && panel_) logf("menu has the screen after %.0f ms", (now - panelOpened_) * 1000);
+            if (isOverlay) panelSeen_ = true;
             if (!windowFocused_) {
-              inputGraceUntil_ = now + 0.4;  // the press that brought us back isn't ours to act on
+              if (!isOverlay) inputGraceUntil_ = now + 0.4;  // the press that brought us back isn't ours to act on
               logf("launcher gained focus (session=%d)", static_cast<int>(sess_.kind));
             }
             windowFocused_ = true;
@@ -391,8 +402,9 @@ int App::run() {
 
     // While a game has the screen, F10 (read straight from the keyboard device) opens the Volcano OS menu.
     input_.setBackgroundHotkey(!opt_.demo && sess_.kind != SessionKind::None && !windowFocused_);
+    input_.setBackgroundPads(sess_.kind != SessionKind::None && !panelDemo_);
     // The controller is the menu's alone while that is open, and a mouse and nothing else while it is one.
-    input_.setExclusive(sess_.kind != SessionKind::None && (pointer_.isOpen() || (overlayWin_ && (panel_ || osk_.isOpen()))));
+    input_.setExclusive(sess_.kind != SessionKind::None && (pointer_.isOpen() || (overlayWin_ && (panel_ || osk_.isOpen() || login_.pid))));
     input_.update(now);
     Action a;
     while (input_.poll(a)) handleAction(a);
@@ -401,20 +413,14 @@ int App::run() {
     pollInbox(now);
     pollPower(now);
     pollUpdater(now);
+    pollConnection(now);
+    pollLoginBrowser(now);
     if (screen_ == Screen::App && activeApp_ && sess_.kind == SessionKind::None) activeApp_->tick(now);
     if (pointer_.isOpen()) {
       const Input::PadInfo pad = Pointer::merge(input_.pads());
       pointerWaits_ = panel_ || osk_.isOpen() || (pointerWaits_ && pad.buttons);
       if (pointerWaits_) pointer_.release();
       else pointer_.update(pad, now);
-    }
-    if (pointer_.isOpen() && !mainFocused_) {
-      // A mouse has to be smooth, and nobody can see the launcher's own window now: skip drawing it, which
-      // would also hold us up (a covered window only gets its turn now and then).
-      renderOverlay(now);
-      ++frameNo_;
-      SDL_Delay(8);
-      continue;
     }
 
     if (!opt_.shotPath.empty()) {
@@ -424,7 +430,26 @@ int App::run() {
     }
     const bool last_ = !opt_.shotPath.empty() && static_cast<int>(frameNo_) + 1 >= opt_.shotFrame;
     gfx_.lintStrict(last_);
-    frame(now, dt);
+    // Hidden behind a browser, a redraw waits about 100 ms for the compositor. The pointer can't.
+    const bool pointing = (login_.pid || (pointer_.isOpen() && (!mainFocused_ || covered_))) && !panel_ && !osk_.isOpen() &&
+                          !(overlayWin_ && overlayWin_->visible());
+    // Nobody can see our own window behind a game, and showing a frame on it can take the compositor a second.
+    // Only on Linux, and only if the menu has a window of its own to be drawn in.
+    bool hidden = false;
+#ifdef __linux__
+    hidden = overlayWin_ && ovReady_ && sess_.kind != SessionKind::None && (!mainFocused_ || covered_) && !panelDemo_ && !redraw_ && opt_.shotPath.empty();
+#endif
+    if (hidden || pointing) renderOverlay(now);
+    else {
+      redraw_ = false;
+      frame(now, dt);
+      // With no keyboard plugged in the console's compositor never tells us we lost the screen, but a frame on a
+      // window nobody can see takes it a second. (Less for a mouse, which that would make jerky: but not before the
+      // app has had time to open, because until then our window is the one on the screen.)
+      const double slow = pointer_.isOpen() && now - sess_.start > 3 ? 0.08 : 0.5;
+      if (sess_.kind != SessionKind::None && overlayWin_ && overlayWin_->expectsFocus() && nowSeconds() - now > slow) covered_ = true;
+    }
+    watchPanel(now);
     ++frameNo_;
     if (last_) {
       if (!saveShot(opt_.shotPath)) exitCode_ = 4;
@@ -432,7 +457,9 @@ int App::run() {
     }
     if (!opt_.shotPath.empty()) SDL_Delay(12);  // nothing paces us off-screen, and animations run on real time
     // A running game doesn't need us at 60 fps.
-    if (sess_.kind != SessionKind::None) SDL_Delay((panel_ || !gameToasts_.empty()) ? 30 : 90);
+    if (pointing) SDL_Delay(8);
+    else if (hidden) SDL_Delay(panel_ || osk_.isOpen() ? 16 : 30);  // nothing is drawn: this is only how soon the menu opens
+    else if (sess_.kind != SessionKind::None) SDL_Delay((panel_ || !gameToasts_.empty()) ? 30 : 90);
   }
 
   // ---- teardown ----------------------------------------------------------------
@@ -643,9 +670,10 @@ void App::boot() {
   resolveAccount();
 }
 
-void App::resolveAccount() {
+// again: a retry in the background, which leaves the sign-in screen alone until there is an answer.
+void App::resolveAccount(bool again) {
   bootStatus_ = "CONNECTING";
-  if (screen_ != Screen::Home) screen_ = Screen::Boot;
+  if (screen_ != Screen::Home && !again) screen_ = Screen::Boot;
   signInBusy_ = true;
   pool_->run<Result<Player>>(
       main_, [this] { return api_.me(); },
@@ -653,7 +681,7 @@ void App::resolveAccount() {
         signInBusy_ = false;
         if (r.ok) {
           player_ = r.value;
-          offline_ = false;
+          reached();
           json j = {{"id", player_.id}, {"gamertag", player_.gamertag}, {"level", player_.level}};
           writeFileAtomic(dataDir() / "player.json", j.dump());
           screen_ = Screen::Home;
@@ -662,12 +690,13 @@ void App::resolveAccount() {
           refreshLibrary(true);
           lastInvitePoll_ = 0;
         } else if (r.unauthorized()) {
+          reached();
           tokenstore::clear();
           api_.setToken("");
           signInError_ = "YOUR SIGN-IN EXPIRED. SIGN IN AGAIN.";
           screen_ = Screen::SignIn;
           screenSince_ = nowSeconds();
-        } else if (r.offline()) {
+        } else if (r.unreachable()) {
           std::string text;
           json j;
           if (readFile(dataDir() / "player.json", text)) j = json::parse(text, nullptr, false);
@@ -675,17 +704,18 @@ void App::resolveAccount() {
             player_.id = j.value("id", int64_t(0));
             player_.gamertag = j.value("gamertag", "");
             player_.level = j.value("level", 0);
-            offline_ = true;
             screen_ = Screen::Home;
             screenSince_ = nowSeconds();
             loadCachedLibrary();
-            toast("OFFLINE. SHOWING YOUR LAST LIBRARY.", theme::warn, 6);
+            unreached();  // often just the Wi-Fi still joining: another try follows in seconds
           } else {
             signInError_ = "CAN'T REACH ZONTO. CHECK YOUR CONNECTION.";
+            if (screen_ != Screen::SignIn) screenSince_ = nowSeconds();
             screen_ = Screen::SignIn;
-            screenSince_ = nowSeconds();
+            unreached();
           }
         } else {
+          reached();
           signInError_ = upper(r.error);
           screen_ = Screen::SignIn;
           screenSince_ = nowSeconds();
@@ -768,21 +798,57 @@ void App::refreshLibrary(bool quiet) {
         loadingLibrary_ = false;
         auto& res = r.first;
         if (res.ok) {
-          offline_ = false;
+          reached();
           writeFileAtomic(dataDir() / "library.json", r.second);
           applyLibrary(std::move(res.value));
           checkAppUpdates(false);
           if (!quiet) toast("LIBRARY UP TO DATE", theme::dim, 2.5);
         } else if (res.unauthorized()) {
+          reached();
           signOut();
           signInError_ = "YOUR SIGN-IN EXPIRED. SIGN IN AGAIN.";
-        } else if (res.offline()) {
-          offline_ = true;
-          toast("OFFLINE. SHOWING YOUR LAST LIBRARY.", theme::warn, 5);
+        } else if (res.unreachable()) {
+          const bool known = offline_;
+          unreached();
+          if (!quiet && offline_ == known) toast("NO ANSWER FROM ZONTO. TRYING AGAIN SOON.", theme::warn, 4);
         } else {
+          reached();
           toast(upper(res.error), theme::err, 6);
         }
       });
+}
+
+// ---- connection -------------------------------------------------------------------
+// "Offline" means Zonto didn't answer, not that the Wi-Fi is down. One lost request proves nothing, so it takes
+// two; and it never sticks, because we keep asking until there is an answer.
+
+void App::reached() {
+  netFails_ = 0;
+  reachAt_ = 0;
+  if (!offline_) return;
+  offline_ = false;
+  logf("connection: Zonto answers again");
+  if (screen_ == Screen::Home) toast("BACK ONLINE", theme::ok, 3);
+}
+
+void App::unreached() {
+  static const double wait[] = {3, 5, 10, 20, 30};
+  ++netFails_;
+  reachAt_ = nowSeconds() + wait[std::min(netFails_, 5) - 1];
+  if (netFails_ < 2 || offline_) return;
+  offline_ = true;
+  logf("connection: no answer from Zonto");
+  if (screen_ == Screen::Home) toast("CAN'T REACH ZONTO. SHOWING YOUR LAST LIBRARY.", theme::warn, 5);
+}
+
+void App::pollConnection(double now) {
+  if (reachAt_ == 0 || now < reachAt_ || opt_.demo || !api_.hasToken()) return;
+  if (loadingLibrary_ || signInBusy_ || sess_.kind != SessionKind::None || screen_ == Screen::Boot) return;
+  const bool known = !player_.gamertag.empty();
+  if (!known && screen_ != Screen::SignIn) return;
+  reachAt_ = 0;  // set again if this try fails too
+  if (known) refreshLibrary(true);
+  else resolveAccount(true);
 }
 
 void App::applyLibrary(std::vector<GameEntry> g) {
@@ -818,6 +884,8 @@ void App::rebuildView() {
     else if (filter_ == Filter::Apps) ok = isApp;
     if (ok) view_.push_back(static_cast<int>(i));
   }
+  // What can't run on this machine goes to the end, whatever it was sorted by.
+  std::stable_partition(view_.begin(), view_.end(), [this](int i) { return primaryFor(games_[i]).kind != Kind::Unavailable; });
   sel_ = std::min(sel_, std::max(0, static_cast<int>(view_.size()) - 1));
   if (!keep.empty())
     for (size_t i = 0; i < view_.size(); ++i)
@@ -1191,6 +1259,9 @@ void App::pollSession(double now) {
 
 void App::endSession(bool crashed, int code) {
   Session s = sess_;
+  if (login_.pid) login_.close();
+  loginResult_.clear();
+  leaveLoginBrowser();
   sess_ = Session{};
   ++sessionNo_;
   logf("session ended: %s (crashed=%d code=%d)", s.slug.c_str(), crashed ? 1 : 0, code);
@@ -1206,6 +1277,7 @@ void App::endSession(bool crashed, int code) {
   gameToasts_.clear();
   gameStatus_.clear();
   if (overlayWin_) overlayWin_->show(false);
+  if (SDL_GetWindowFlags(win_) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win_);
   SDL_RaiseWindow(win_);
 
   int minutes = static_cast<int>((nowSeconds() - s.start) / 60);
@@ -1234,9 +1306,11 @@ void App::endSession(bool crashed, int code) {
 
 void App::handleAction(Action a) {
   if (!opt_.demo && !opt_.dev) {  // (demo/screenshot runs have no real window focus to speak of)
-    // Another window (a game, the browser) has the screen: those presses are for it. The one
-    // exception is Home while a session runs, which is how the player gets back to us.
-    if (!windowFocused_ && sess_.kind != SessionKind::App && !(sess_.kind != SessionKind::None && a == Action::Home)) return;
+    // Another window (a game, the browser) has the screen: those presses are for it. The exceptions are Home
+    // while a session runs, which is how the player gets back to us, and anything once our menu or keyboard is
+    // up: not every overlay takes the keyboard focus.
+    const bool ours = sess_.kind != SessionKind::None && (a == Action::Home || panel_ || osk_.isOpen());
+    if (!windowFocused_ && sess_.kind != SessionKind::App && !ours) return;
     if (a != Action::Home && nowSeconds() < inputGraceUntil_) return;
   }
   if (saver_) {  // the press that wakes the screen does nothing else
@@ -1286,19 +1360,20 @@ void App::handleAction(Action a) {
   // A game is running: Home opens the Volcano OS menu over it.
   if (sess_.kind != SessionKind::None) {
     if (!panel_) {
+      if (login_.pid && a != Action::Home) return;  // see pollLoginBrowser
       if (sess_.kind == SessionKind::App && a != Action::Home) {
         if (pointer_.isOpen() && a == Action::X) startTyping();
         else if (sessionApp_) sessionApp_->sessionAction(a);  // the app drives its player with the controller
         return;
       }
       if (a == Action::Home) {
-        logf("Home pressed during a %s session (native overlay: %s)",
-             sess_.kind == SessionKind::WebGame ? "web" : sess_.kind == SessionKind::App ? "app" : "native", overlayWin_ ? "yes" : "no");
+        logf("Home pressed during a %s session (menu: %s)",
+             sess_.kind == SessionKind::WebGame ? "web" : sess_.kind == SessionKind::App ? "app" : "native", overlayWin_ ? overlayWin_->name() : "in the launcher");
         if (!overlayWin_ && sess_.kind == SessionKind::App) {
           toast("Stopping " + sess_.name, theme::dim, 3);  // nothing can be drawn above the player here: Home leaves it
           stopAsked_ = true;  // so its exit code is not reported as a crash
           stopAskedAt_ = nowSeconds();
-          proc_.terminate();
+          stopApp();
         } else if (!overlayWin_ && sess_.kind == SessionKind::WebGame) {
           // Nothing can be drawn above a browser window here (we can't raise a window over another
           // application on Wayland), so a menu would open invisibly behind it. Home simply leaves the
@@ -1457,7 +1532,7 @@ void App::initApps() {
     if (sess_.kind != SessionKind::App) return;
     stopAsked_ = true;
     stopAskedAt_ = nowSeconds();
-    proc_.terminate();
+    stopApp();
   };
   ctx.stopping = [this] { return stopAsked_; };
   ctx.pointer = [this](bool on) {
@@ -1545,6 +1620,12 @@ void App::openApp(AppModule* app) {
   app->open();
 }
 
+// Orbit runs in a browser, which may be wrapped in a sandbox. Players are asked themselves.
+void App::stopApp() {
+  if (appProfile_.empty()) proc_.terminate();
+  else closeBrowser(proc_, appProfile_);
+}
+
 bool App::launchApp(const AppLaunch& l) {
   if (!activeApp_ || sess_.kind != SessionKind::None || proc_.running() || nowSeconds() - lastLaunchAt_ < 2) {
     logf("ignoring a second app launch");
@@ -1552,12 +1633,20 @@ bool App::launchApp(const AppLaunch& l) {
   }
   lastLaunchAt_ = nowSeconds();
   std::string err;
-  if (!proc_.spawnArgv(l.exe, l.workdir, l.args, dataDir() / "logs" / l.log, err, l.env)) {
+  GameProcess::Env env = l.env;
+  if (activeApp_->signsInWithBrowser()) {  // for the console's xdg-open, which passes it on to the page
+    const PadStyle st = input_.style();
+    env.push_back({"VOS_LOGIN_BROWSER", st == PadStyle::PlayStation ? "playstation" : st == PadStyle::Nintendo ? "nintendo" : "xbox"});
+  }
+  if (!proc_.spawnArgv(l.exe, l.workdir, l.args, dataDir() / "logs" / l.log, err, env)) {
     toast(err, theme::err, 7);
     return false;
   }
   sess_ = Session{SessionKind::App, "app:" + activeApp_->info().id, l.title, nowSeconds(), nowSeconds(), true};
   sessionApp_ = activeApp_;
+  appProfile_.clear();
+  for (const std::string& arg : l.args)
+    if (arg.rfind("--user-data-dir=", 0) == 0) appProfile_ = arg.substr(16);
   input_.setGuideReserved(sessionApp_->ownsGuideButton());
   if (sessionApp_->pointer() == AppModule::PointerUse::On) setPointer(true);
   beginSession();
@@ -1950,7 +2039,8 @@ void App::handleControlCenter(Action a) {
 namespace vos {
 
 void App::initOverlay() {
-  overlayWin_ = createOverlayWindow();
+  overlayWin_ = createOverlayWindow(win_);
+  logSetup();
   if (!overlayWin_) return;
   // Match the display's aspect so the overlay isn't stretched on ultrawides.
   SDL_Rect b{0, 0, 16, 9};
@@ -1968,6 +2058,32 @@ void App::initOverlay() {
   }
 }
 
+// What a problem with controllers or the in-game menu on somebody's Steam Deck would come down to.
+void App::logSetup() {
+  SDL_version v;
+  SDL_GetVersion(&v);
+  const char* driver = SDL_GetCurrentVideoDriver();
+  SDL_RendererInfo ri{};
+  if (ren_) SDL_GetRendererInfo(ren_, &ri);
+  logf("Volcano OS " VOS_VERSION ", SDL %d.%d.%d, video %s/%s, in-game menu: %s", v.major, v.minor, v.patch, driver ? driver : "?",
+       ri.name ? ri.name : "?", overlayWin_ ? overlayWin_->name() : "in the launcher");
+#ifdef __linux__
+  for (const char* n : {"XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "GAMESCOPE_WAYLAND_DISPLAY", "SteamDeck", "SteamGamepadUI", "SteamGameId", "DISPLAY",
+                        "SDL_GAMECONTROLLER_IGNORE_DEVICES", "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD",
+                        "SDL_JOYSTICK_HIDAPI", "VOS_OVERLAY_WINDOW"})
+    if (const char* s = std::getenv(n)) logf("  %s=%.200s", n, s);
+#endif
+}
+
+// The menu's window should have the keyboard almost at once. If not it is probably behind the game, so try again.
+// (If we never lost the keyboard to the game there isn't one, and this says nothing.)
+void App::watchPanel(double now) {
+  if (!panel_ || panelSeen_ || panelRetried_ || !overlayWin_ || !overlayWin_->expectsFocus() || !overlayWin_->visible() || mainFocused_ || now - panelOpened_ < 1) return;
+  panelRetried_ = true;
+  logf("the menu didn't get the keyboard within a second; opening its window again");
+  overlayWin_->show(false);  // the next frame makes a new one
+}
+
 void App::shutdownOverlay() {
   if (ovReady_) ovGfx_.shutdown();
   ovReady_ = false;
@@ -1980,6 +2096,7 @@ void App::shutdownOverlay() {
 
 void App::beginSession() {
   stopAsked_ = false;
+  covered_ = false;
   sfx_.suspend(true);
   gameStatus_.clear();
   panel_ = false;
@@ -2011,6 +2128,7 @@ void App::openPanel() {
   panelSel_ = 0;
   quitArmed_ = false;
   panelOpened_ = nowSeconds();
+  panelSeen_ = panelRetried_ = false;
   panelFriends_.clear();
   panelAudio_ = {};
   pool_->run<AudioState>(main_, [this] { return sysctl_->audio(); }, [this](AudioState a) {
@@ -2018,6 +2136,7 @@ void App::openPanel() {
     if (a.supported && !panelAudio_.supported && panelSel_ > 0) ++panelSel_;
     panelAudio_ = std::move(a);
   });
+  input_.setExclusive(overlayWin_ != nullptr);  // now, not when the window is up
   if (!overlayWin_) {  // no native overlay: show it in the launcher window, in front of the game
     SDL_ShowWindow(win_);
     SDL_RestoreWindow(win_);
@@ -2053,7 +2172,7 @@ std::vector<App::PanelRow> App::panelRows() const {
   if (sess_.kind == SessionKind::App && sessionApp_ && !sessionApp_->typeSteps().empty()) r.push_back(PanelRow::Type);
   if (Pointer::possible() && sess_.kind == SessionKind::App && sessionApp_ && sessionApp_->pointer() != AppModule::PointerUse::None) r.push_back(PanelRow::Mouse);
   if (panelAudio_.supported) r.push_back(PanelRow::Volume);
-  if (sess_.kind != SessionKind::WebGame) r.push_back(PanelRow::Switch);
+  if (sess_.kind != SessionKind::WebGame && (!overlayWin_ || overlayWin_->canSwitch())) r.push_back(PanelRow::Switch);
   r.push_back(PanelRow::Quit);
   return r;
 }
@@ -2082,7 +2201,13 @@ void App::panelAction() {
   const std::vector<PanelRow> rows = panelRows();
   const bool native = sess_.kind != SessionKind::WebGame;
   switch (rows[std::min<size_t>(panelSel_, rows.size() - 1)]) {
-    case PanelRow::Resume: closePanel(); break;
+    case PanelRow::Resume:
+      closePanel();
+#ifdef __linux__
+      // After "Switch to Volcano OS" our window is in front of the game.
+      if (overlayWin_ && !overlayWin_->expectsFocus() && mainFocused_) SDL_MinimizeWindow(win_);
+#endif
+      break;
     case PanelRow::Type:
       closePanel(false);  // the keyboard takes its place on the overlay
       startTyping();
@@ -2098,7 +2223,9 @@ void App::panelAction() {
     case PanelRow::Switch:
       closePanel(false);  // staying in the launcher: bring it forward rather than minimising it
       SDL_ShowWindow(win_);
+      if (SDL_GetWindowFlags(win_) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(win_);  // an earlier Resume put it away
       SDL_RaiseWindow(win_);
+      if (overlayWin_) overlayWin_->bringLauncherForward();
       break;
     case PanelRow::Quit:
       if (!native) {
@@ -2110,7 +2237,8 @@ void App::panelAction() {
       } else {
         stopAsked_ = true;  // so its exit code is not reported as a crash
         stopAskedAt_ = nowSeconds();
-        proc_.terminate();
+        if (sess_.kind == SessionKind::Native) proc_.terminateTree();
+        else stopApp();
         closePanel();
       }
       break;
@@ -2122,7 +2250,10 @@ void App::pollInbox(double now) {
   if (opt_.demo || !api_.hasToken() || offline_ || player_.gamertag.empty()) return;
   if (sess_.kind == SessionKind::None && !saver_ && now - lastHello_ > 120) {
     lastHello_ = now;
-    pool_->submit([this] { api_.request("POST", "/api/presence", "{}"); });
+    pool_->run<Result<std::string>>(main_, [this] { return api_.request("POST", "/api/presence", "{}"); }, [this](Result<std::string> r) {
+      if (r.unreachable()) unreached();
+      else reached();
+    });
   }
   const bool playing = sess_.kind != SessionKind::None;
   if (now - lastInvitePoll_ < (playing ? 30 : 60)) return;
@@ -2184,12 +2315,116 @@ void App::startTyping() {
   SDL_StartTextInput();
 }
 
+// chiaki-ng signs in to PlayStation Network in a web browser, and wants the address that ends on pasted back.
+// With only a controller that is a dead end, so while that browser is open: left stick = pointer, right stick =
+// scroll, A / X = left / right click, B = back, Y = keyboard, Start = close. The page shows the same list
+// (assets/login-browser). When the sign-in is done we close the browser and put the address on the clipboard.
+void App::pollLoginBrowser(double now) {
+  if (sess_.kind != SessionKind::App || !sessionApp_ || !sessionApp_->signsInWithBrowser()) return;
+  if (now >= loginCheckAt_) {
+    loginCheckAt_ = now + 0.4;
+    const LoginBrowser b = LoginBrowser::find();
+    if (b.pid != login_.pid) {
+      leaveLoginBrowser();
+      if (b.pid) {
+        login_ = b;
+        std::string err;
+        if (!mouse_.open(err)) logf("sign-in browser: no pointer (%s)", err.c_str());
+        else logf("sign-in browser open: the controller is a mouse");
+        loginButtons_ = ~0u;  // whatever is held now was meant for the app
+        loginMovedAt_ = now;
+        loginAskAt_ = now + 2;
+      }
+    }
+  }
+  if (!login_.pid) return;
+
+  uint32_t down = 0;
+  PadSticks s;
+  for (const Input::PadInfo& p : input_.pads()) {
+    down |= p.buttons;
+    s.lx += p.lx, s.ly += p.ly, s.rx += p.rx, s.ry += p.ry;
+  }
+  const double dt = now - loginMovedAt_;
+  loginMovedAt_ = now;
+  const bool ours = !panel_ && !osk_.isOpen();
+  if (!ours) down = 0;
+  const auto bit = [](SDL_GameControllerButton b) { return 1u << b; };
+  if (loginButtons_ == ~0u) {
+    if (down) return;
+    loginButtons_ = 0;
+  }
+  const uint32_t changed = down ^ loginButtons_;
+  loginButtons_ = down;
+  if (changed & bit(SDL_CONTROLLER_BUTTON_A)) mouse_.button(VirtualMouse::Left, down & bit(SDL_CONTROLLER_BUTTON_A));
+  if (changed & bit(SDL_CONTROLLER_BUTTON_X)) mouse_.button(VirtualMouse::Right, down & bit(SDL_CONTROLLER_BUTTON_X));
+  if (changed & bit(SDL_CONTROLLER_BUTTON_B)) mouse_.button(VirtualMouse::Back, down & bit(SDL_CONTROLLER_BUTTON_B));
+  if (!ours) return padMouse_.reset();
+  mouse_.move(padMouse_.step(s, dt));
+
+  const uint32_t up = changed & ~down;  // on release, so that the press is over before anything else gets it
+  if (up & bit(SDL_CONTROLLER_BUTTON_Y)) {
+    osk_.show("Type into the page (click a box first)", "", 256, [this](const std::string& t) {
+      typeText_ = t;
+      typeAt_ = nowSeconds() + 0.7;
+    });
+    SDL_StartTextInput();
+  } else if ((up & bit(SDL_CONTROLLER_BUTTON_START)) && !(down & bit(SDL_CONTROLLER_BUTTON_BACK)) && !(up & bit(SDL_CONTROLLER_BUTTON_BACK))) {
+    login_.close();
+  }
+
+  if (loginAsking_ || now < loginAskAt_ || !loginResult_.empty()) return;
+  loginAskAt_ = now + 0.7;
+  loginAsking_ = true;
+  pool_->run<std::string>(
+      main_, [b = login_] {
+        const int port = b.devToolsPort();
+        if (!port) return std::string();
+        HttpRequest r;
+        r.url = "http://127.0.0.1:" + std::to_string(port) + "/json/list";
+        r.timeoutSec = 3;
+        return signInResult(httpRequest(r).body);
+      },
+      [this, pid = login_.pid](std::string url) {
+        loginAsking_ = false;
+        if (url.empty() || pid != login_.pid) return;
+        logf("sign-in browser: finished");
+        loginResult_ = std::move(url);
+        login_.close();
+      });
+}
+
+void App::leaveLoginBrowser() {
+  if (!login_.pid) return;
+  login_ = LoginBrowser{};
+  mouse_.close();
+  padMouse_.reset();
+  std::error_code ec;
+  fs::remove(LoginBrowser::noteFile(), ec);
+  logf("sign-in browser closed");
+  if (loginResult_.empty()) return;
+  pool_->run<CmdResult>(
+      main_, [url = std::move(loginResult_), this, mine = sessionNo_.load()] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));  // the app has the screen again by then
+        if (sessionNo_ != mine) return CmdResult{};
+        // It stays behind to hand the text over, so it mustn't hold on to our pipe.
+        return runCmd({"sh", "-c", "exec wl-copy --type text/plain >/dev/null 2>&1"}, 10, url);
+      },
+      [](CmdResult r) {
+        if (r.code != 0) logf("sign-in browser: couldn't copy the address (%d)", r.code);
+      });
+  loginResult_.clear();
+}
+
 void App::typeIntoSession(double now) {
   if (typeText_.empty() || now < typeAt_ || osk_.isOpen() || !sessionApp_) return;
   // One short helper process per step, and none once the app has gone: if our window gets the keyboard back
   // while the helper's stand-in keyboard still exists, SDL 2 crashes on its key map.
+  // In the sign-in browser: replace what the box has.
+  using Steps = std::vector<std::vector<std::string>>;
+  const Steps page = {{"wtype", "-s", "250", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-d", "12", "-", "-s", "100"}};
   pool_->run<CmdResult>(
-      main_, [this, steps = sessionApp_->typeSteps(), text = std::move(typeText_), mine = sessionNo_.load()] {
+      main_, [this, steps = login_.pid ? page : sessionApp_->typeSteps(), text = std::move(typeText_), mine = sessionNo_.load()] {
         CmdResult r;
         for (auto& cmd : steps) {
           if (sessionNo_ != mine) break;
@@ -2211,7 +2446,7 @@ void App::renderOverlay(double now) {
   while (!gameToasts_.empty() && gameToasts_.front().until < now) gameToasts_.pop_front();
   if (!overlayWin_ || !ovReady_ || panelDemo_) return;  // fallback path draws inside the launcher
   const bool keys = sess_.kind != SessionKind::None && osk_.isOpen();
-  bool want = sess_.kind != SessionKind::None && (panel_ || keys || (!gameToasts_.empty() && !overlayWin_->takesFocus()));
+  bool want = sess_.kind != SessionKind::None && (panel_ || keys || (!gameToasts_.empty() && !overlayWin_->coversGame()));
   if (!want) {
     if (overlayWin_->visible()) {
       overlayWin_->show(false);

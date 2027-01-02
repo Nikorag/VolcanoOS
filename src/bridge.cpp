@@ -77,6 +77,11 @@ bool GameBridge::parse(const std::string& text, GameEvent& out) {
   return !out.title.empty() || !out.body.empty();
 }
 
+bool GameBridge::isExit(const std::string& text) {
+  const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+  return j.is_object() && j.contains("kind") && j["kind"].is_string() && j["kind"].get<std::string>() == "exit";
+}
+
 bool GameBridge::start(std::function<void(GameEvent)> onEvent) {
   stop();
 #ifdef _WIN32

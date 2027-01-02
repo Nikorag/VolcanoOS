@@ -28,6 +28,8 @@ void logf(const char* fmt, ...)
 // ---- paths -----------------------------------------------------------------
 // Per-user, machine-local data (never roaming: games are gigabytes).
 const fs::path& dataDir();
+// The Volcano OS image, where the launcher is the whole system: there is no desktop behind it.
+bool isConsole();
 // Where bundled assets (fonts) live. Falls back to the source tree.
 const fs::path& assetDir();
 fs::path gamesDir();

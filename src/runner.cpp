@@ -1,6 +1,7 @@
 #include "runner.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -44,6 +45,45 @@ std::string withScreenSize(const fs::path& exe, const std::string& args, int w, 
   }
   if (!fullscreen || w <= 0 || h <= 0 || !isGodotGame(exe)) return args;
   return "--resolution " + std::to_string(w) + "x" + std::to_string(h) + " " + args;
+}
+
+std::vector<ProcInfo> processList() {
+  std::vector<ProcInfo> out;
+#ifdef __linux__
+  std::error_code ec;
+  for (fs::directory_iterator it("/proc", ec), end; !ec && it != end; it.increment(ec)) {
+    ProcInfo p;
+    p.pid = std::atoi(it->path().filename().string().c_str());
+    std::string stat, cmd;
+    if (p.pid <= 0 || !readFile(it->path() / "stat", stat)) continue;
+    const size_t name = stat.rfind(") ");  // "pid (name) state parent ...", and the name can hold anything
+    if (name == std::string::npos || name + 4 >= stat.size()) continue;
+    p.parent = std::atoi(stat.c_str() + name + 4);
+    readFile(it->path() / "cmdline", cmd);
+    for (size_t i = 0; i < cmd.size();) {
+      const size_t j = std::min(cmd.find('\0', i), cmd.size());
+      p.args.push_back(cmd.substr(i, j - i));
+      i = j + 1;
+    }
+    out.push_back(std::move(p));
+  }
+#endif
+  return out;
+}
+
+std::vector<int> descendants(const std::vector<ProcInfo>& all, int root) {
+  std::vector<int> out;
+  std::vector<int> todo = {root};
+  while (!todo.empty()) {
+    const int parent = todo.back();
+    todo.pop_back();
+    for (const ProcInfo& p : all)
+      if (p.parent == parent && p.pid != root && std::find(out.begin(), out.end(), p.pid) == out.end()) {
+        out.push_back(p.pid);
+        todo.push_back(p.pid);
+      }
+  }
+  return out;
 }
 
 GameProcess::~GameProcess() {
@@ -98,6 +138,7 @@ void GameProcess::terminate() {
   if (valid_) TerminateProcess(static_cast<HANDLE>(handle_), 1);
 }
 
+void GameProcess::terminateTree() { terminate(); }
 void GameProcess::forceKill() { terminate(); }  // already unconditional on Windows
 
 #else
@@ -189,8 +230,18 @@ void GameProcess::terminate() {
   if (valid_) kill(pid_, SIGTERM);
 }
 
+void GameProcess::terminateTree() {
+  if (!valid_) return;
+  const std::vector<int> below = descendants(processList(), pid_);  // before the parent goes and they are orphans
+  for (int p : below) kill(p, SIGTERM);
+  kill(pid_, SIGTERM);
+}
+
 void GameProcess::forceKill() {
-  if (valid_) kill(pid_, SIGKILL);
+  if (!valid_) return;
+  const std::vector<int> below = descendants(processList(), pid_);
+  for (int p : below) kill(p, SIGKILL);
+  kill(pid_, SIGKILL);
 }
 
 #endif

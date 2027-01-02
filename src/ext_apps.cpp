@@ -71,18 +71,15 @@ void ExternalApp::sessionEnded(int code) {
   const bool early = code != 0 && !c_.stopping() && nowSeconds() - startedAt_ < 15;
   if (early) {
     std::string say;
-    if (!retried_ && recover(code, say)) {
-      retried_ = true;
+    if (recover(code, say)) {
       retryAt_ = nowSeconds() + 2.2;  // a second launch is ignored for the first two seconds
       return;
     }
     problem_ = say.empty() ? info().name + " stopped straight away (code " + std::to_string(code) + ")." : say;
     guide_ = true;
     sel_ = 0;
-    retried_ = false;
     return;
   }
-  retried_ = false;
   c_.leave();
 }
 
@@ -227,17 +224,27 @@ bool BrowserApp::prepare(const std::string& url, AppLaunch& l, std::string& err)
             "--autoplay-policy=no-user-gesture-required", "--hide-crash-restore-bubble"};
 #ifdef __linux__
   l.args.push_back("--password-store=basic");  // no desktop keyring to ask
+  // Full screen, as web games are. Without it the browser opens as an ordinary window (see webview.cpp).
+  if (kiosk_) l.args.push_back("--kiosk");
 #else
-  l.args.push_back("--start-fullscreen");  // on the console cage does that
+  l.args.push_back("--start-fullscreen");
 #endif
   if (noGpu_) l.args.push_back("--disable-gpu");
   return true;
 }
 
 bool BrowserApp::recover(int code, std::string& say) {
-  // The browser aborting at once is nearly always its GPU process (same as for web games, see webview.cpp).
+  // The browser aborts at once on machines that can't give it a full-screen window (a VM under cage), but nearly
+  // always because of its GPU process (same as for web games, see webview.cpp). Try without each in turn.
+#ifdef __linux__
+  if (code > 128 && kiosk_ && !noGpu_) {
+    kiosk_ = false;
+    return true;
+  }
+#endif
   if (code > 128 && !noGpu_) {
     noGpu_ = true;
+    kiosk_ = true;
     return true;
   }
   say = "The browser " + info().name + " runs in stopped straight away. Restart the console and try again.";
@@ -291,7 +298,7 @@ std::vector<ExternalApp::Step> ChiakiApp::steps() const {
   return {{"Turn on Remote Play on your PlayStation", "PS5: Settings, System, Remote Play. PS4: Settings, Remote Play Connection Settings. Keep it on the same network as this console."},
           {"Choose \"Link Device\" there", "It shows an 8-digit code that works for a few minutes."},
           {"Open chiaki-ng and pick your PlayStation", "It appears by itself when it's switched on. chiaki-ng asks for your account ID (\"Public Lookup\" finds it from your PSN name) and the code."},
-          {"To quit, or to type", "Hold Start and Select for the Volcano OS menu. Choose \"Quit chiaki-ng\" to leave. In a text box, \"Type text\" opens the on-screen keyboard. A USB keyboard works too, and is easier for \"PSN Login\"."}};
+          {"To quit, or to type", "Hold Start and Select for the Volcano OS menu. Choose \"Quit chiaki-ng\" to leave. In a text box, \"Type text\" opens the on-screen keyboard. \"PSN Login\" opens a web page: the left stick moves the pointer there, and when it closes, choose \"Click to Paste URL\"."}};
 }
 
 std::vector<ExternalApp::Control> ChiakiApp::controls() const {
@@ -384,7 +391,7 @@ std::string OrbitApp::status() const { return flag("opened") ? "In the app" : ""
 
 std::vector<ExternalApp::Step> OrbitApp::steps() const {
   return {{"Have your details ready", "The address of your Jellyfin, Emby or Plex server, or the web address of your M3U playlist and TV guide."},
-          {"Open Orbit and go to Settings", "Add them there. The on-screen keyboard opens when you choose a box to type in."},
+          {"Open Orbit and go to Settings", "Choose Set up from your phone and scan the code to type them there, or use the on-screen keyboard here."},
           {"Watch", "In the guide, up and down change channel and left and right move through time. Back shrinks the picture into the corner and keeps it playing."},
           {"If a channel has no picture or sound", "This version plays through the web browser, which can't decode every format the Android app can, such as MPEG-2 or AC-3."}};
 }

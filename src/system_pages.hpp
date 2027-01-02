@@ -42,7 +42,8 @@ class SystemPages {
     std::function<std::vector<StoredGame>()> storedGames;
     std::function<void(const std::string& slug)> uninstall;  // confirmed already
     std::function<void()> resetConsole;                      // confirmed already
-    std::function<void()> quit;                              // leave Volcano OS
+    std::function<void()> quit;                              // leave Volcano OS; empty = there is nowhere to go
+    std::function<bool()> reachable;                         // Zonto answered when last asked
     Updater* updater = nullptr;
     std::function<void()> restartUpdated;                    // start again as the version that was downloaded
   };
@@ -106,6 +107,7 @@ class SystemPages {
   void btAction(const BtDevice& d);
   void refreshStatus();
   bool handleAbout(Action a);
+  std::vector<int> powerButtons() const;
   void drawAbout(double now, PadStyle st);
   bool canUpdate() const { return h_.updater && h_.updater->supported(); }
   void updateButton();

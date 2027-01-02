@@ -58,7 +58,6 @@ class ExternalApp : public AppModule {
   int sel_ = 0;
   std::string problem_;
   double startedAt_ = 0, retryAt_ = 0;
-  bool retried_ = false;
 };
 
 // One that runs in the Chromium browser, in a window without an address bar and with a profile of its own.
@@ -74,7 +73,7 @@ class BrowserApp : public ExternalApp {
   fs::path profile(const fs::path& browser) const;
 
  private:
-  bool noGpu_ = false;
+  bool noGpu_ = false, kiosk_ = true;
 };
 
 class ChiakiApp : public ExternalApp {
@@ -83,6 +82,7 @@ class ChiakiApp : public ExternalApp {
   Info info() const override;
   std::string status() const override;
   bool ownsGuideButton() const override { return true; }  // it's the PlayStation button
+  bool signsInWithBrowser() const override { return true; }
   std::vector<std::vector<std::string>> typeSteps() const override;
 
  protected:

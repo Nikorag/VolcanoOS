@@ -798,14 +798,20 @@ void App::drawTile(const GameEntry& g, float x, float y, float s, float focus, d
   const float r = s * 0.22f;
   if (focus > 0.02f) gfx_.glow(x + s / 2, y + s / 2 + 14, s * 0.95f, s * 0.8f, Color(0, 0, 0, 120).alpha(focus));
   // Fill the whole tile with art: the wide key art when there is some, else the logo image.
-  const ArtImage* fill = g.heroUrl.empty() ? nullptr : art_->get(g.heroUrl, 288);
-  if (!fill) fill = art_->get(g.logoUrl, 288);
+  const bool off = primaryFor(g).kind == Kind::Unavailable;
+  const bool cut = x < 0 || x + s > gfx_.W();  // scrolling off the end of the row
+  const ArtImage* fill = g.heroUrl.empty() ? nullptr : art_->get(g.heroUrl, 288, off);
+  if (!fill) fill = art_->get(g.logoUrl, 288, off);
   if (fill) {
     gfx_.rrectGrad(x, y, s, s, r, Color(46, 36, 30), Color(30, 23, 19));
     gfx_.imageRound(fill->tex, fill->w, fill->h, x, y, s, s, r, art_->fade(fill, now));
   } else {
+    if (cut) gfx_.lintMute(1);
     ui::placeholder(gfx_, x, y, s, s, g.slug);
+    if (cut) gfx_.lintMute(-1);
+    if (off) gfx_.rrect(x, y, s, s, 10, Color(70, 66, 64, 190));
   }
+  if (off) gfx_.rrect(x, y, s, s, fill ? r : 10, Color(14, 11, 10, selected ? 90 : 150));
   if (selected) {
     if (homeFocus_ == 1) {
       gfx_.rrectLine(x - 4, y - 4, s + 8, s + 8, r + 4, 4, Color(255, 255, 255));
@@ -820,7 +826,6 @@ void App::drawTile(const GameEntry& g, float x, float y, float s, float focus, d
     TextStyle w = mono(14, theme::text, 0);
     float cw = gfx_.measure("Web", w).x + 22;
     gfx_.rrect(x + 12, y + s - 40, cw, 28, 14, Color(14, 11, 10, 200));
-    const bool cut = x < 0 || x + s > gfx_.W();  // scrolling off the end of the row
     if (cut) gfx_.lintMute(1);
     gfx_.text("Web", x + 23, y + s - 40 + (28 - gfx_.measure("Web", w).y) / 2, w);
     if (cut) gfx_.lintMute(-1);
@@ -877,6 +882,7 @@ void App::drawShelf(double now, float dt) {
       else if (p.kind == Kind::Installing) { st = "Installing"; sc = theme::ember; }
       else if (inst || g.isWeb()) { st = isAppSlug(g.slug) ? "Ready" : "Ready to play"; sc = theme::ok; }
       else if (g.hasBuild || p.kind == Kind::Install) st = "Not installed";
+      else { st = "Not on this device"; sc = theme::faint; }
       TextStyle ss = head(18, sc.alpha(a), 0);
       float th = nmm.y + 6 + gfx_.measure("A", ss).y;
       gfx_.text(g.name, tx, cy - th / 2, nm);
@@ -919,8 +925,9 @@ void App::drawControlCenter(double now) {
     float rx = W - kHome - gfx_.measure(clock, c).x;
     gfx_.text(clock, rx, sy + 76, c);
     TextStyle on = head(22, Color(212, 200, 191).alpha(k), 0, false);
-    const bool online = ccNetLoaded_ && ccNet_.supported ? ccNet_.online : !offline_;
-    std::string label = online ? "Online" : "Offline";
+    const bool linked = !ccNetLoaded_ || !ccNet_.supported || ccNet_.online;
+    const bool online = linked && !offline_;
+    std::string label = online ? "Online" : linked ? "Can't reach Zonto" : "Offline";
     rx -= 30 + gfx_.measure(label, on).x;
     gfx_.text(label, rx, sy + 80, on);
     rx -= 36;
