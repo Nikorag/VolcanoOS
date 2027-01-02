@@ -1,4 +1,5 @@
-// Apps framework: self-contained "apps" (a media player, ...) that live beside games on Home.
+// Apps framework: self-contained "apps" (a media player, ...) that live beside games on Home. Ones that
+// have to be installed first are on the Apps page until they are.
 //
 // An app owns its own screens and its own account/state. The launcher gives it a context (drawing,
 // artwork, a worker pool, toasts, the on-screen keyboard) and a way to hand the screen to an external
@@ -17,6 +18,7 @@
 #include "gfx.hpp"
 #include "input.hpp"
 #include "installer.hpp"
+#include "pointer.hpp"
 #include "runner.hpp"
 #include "util.hpp"
 
@@ -49,6 +51,7 @@ struct AppContext {
   std::function<fs::path(const std::string& slug)> installDir;  // where an installable app is; empty if it isn't
   std::function<void()> leave;     // close the app's screen, back to Home
   std::function<void()> stop;      // end the running session, as if the player had chosen to
+  std::function<void(bool on)> pointer;  // the controller as a mouse, for the running app (see AppModule::pointer)
   std::function<bool()> stopping;  // the session that just ended was stopped on purpose
 };
 
@@ -63,13 +66,15 @@ class AppModule {
     Color accent;
   };
 
-  // For an app that isn't part of Volcano OS: where to get it. The launcher shows it on Home as not
-  // installed, and handles installing, updating and removing it.
+  // For an app that isn't part of Volcano OS: where to get it. The launcher offers it on the Apps page and
+  // handles installing, updating and removing it. Once installed it is on Home.
   struct Package {
     InstallSource source;
     uint64_t approxBytes = 0;  // shown before the real size is known
     std::string unsupported;   // why it can't run on this machine; empty = it can
     std::string credit;        // whose it is
+    std::string versionOf;     // what has the version number, when that isn't the app itself
+    bool updates() const { return source.format != InstallSource::Local; }  // has versions at all
   };
 
   explicit AppModule(AppContext& c) : c_(c) {}
@@ -91,6 +96,7 @@ class AppModule {
   virtual std::string status() const { return {}; }
   virtual const Package* package() const { return nullptr; }  // null = built in
   virtual void openGuide() { open(); }                        // "How it works" in the app's menu
+  virtual void forget() {}  // remove what it keeps outside <data>/app-data/<id>; uninstalled for good
 
   // ---- playback session (the app launched a player through AppContext::launch) ------------------
   // A press arrived while the player has the screen. Return true if it was used.
@@ -105,6 +111,11 @@ class AppModule {
   virtual std::vector<std::vector<std::string>> typeSteps() const { return {}; }
   // It opens a web browser to sign in, which the player then needs a mouse for (see padmouse.hpp).
   virtual bool signsInWithBrowser() const { return false; }
+  // The app is made for a mouse: the controller works one while it runs (see pointer.hpp). Offered = only once the
+  // player turns it on in the in-game menu.
+  enum class PointerUse { None, Offered, On };
+  virtual PointerUse pointer() const { return PointerUse::None; }
+  virtual Pointer::Back pointerBack() const { return Pointer::Back::Browser; }
   // Short line for the in-game menu ("Episode 3 · 12:41 / 44:10").
   virtual std::string sessionStatus() const { return {}; }
 

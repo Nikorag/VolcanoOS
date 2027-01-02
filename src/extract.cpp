@@ -39,7 +39,9 @@ ExtractResult extractArchive(const fs::path& archivePath, const fs::path& dest,
   struct archive* in = archive_read_new();
   archive_read_support_format_zip(in);
   archive_read_support_format_tar(in);
+  archive_read_support_format_ar(in);
   archive_read_support_filter_gzip(in);
+  archive_read_support_filter_xz(in);
   archive_read_support_filter_none(in);
 
   struct archive* out = archive_write_disk_new();

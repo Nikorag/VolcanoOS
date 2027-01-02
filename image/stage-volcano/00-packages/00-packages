@@ -4,8 +4,10 @@
 # Kiosk compositor: runs the launcher fullscreen, and XWayland for X11-only games.
 cage
 xwayland
-# Sets the screen mode (files/volcano-screen).
+# Sets the screen mode (packaging/console/screen).
 wlr-randr
+# A mouse pointer that can be made big enough to see from the sofa, for apps worked with one.
+dmz-cursor-theme
 
 # Launcher runtime libraries (kept explicitly so autoremove never strips them).
 libsdl2-2.0-0

@@ -14,22 +14,25 @@ using namespace vos;
 static void usage() {
   std::puts(
       "Zonto Volcano - Volcano OS " VOS_VERSION " (standalone console for Zonto Games)\n\n"
+      "  --version             print the version and exit\n"
       "  --windowed            start in a window instead of fullscreen\n"
       "  --fullscreen          force fullscreen\n"
       "  --size WxH            window size when windowed (default 1600x900)\n"
       "  --demo                offline fixture library (no network, fake installs)\n"
       "  --screen NAME         with --demo: signin | signin-phone | system | wifi | bluetooth | sound | display |\n"
-      "                        storage | controllers | about | achievements | social | profile | store |\n"
+      "                        storage | controllers | about[-update | -ready | -flash] | achievements | social | profile | store |\n"
       "                        product | product-buy | game | game-achievements | game-boards |\n"
       "                        game-notes | game-servers | inbox | downloads | saver | jellyfin[-...] |\n"
-      "                        chiaki[-...] | orbit[-...] | low-power[-about | -game]\n"
+      "                        apps | NAME[-problem | -tile | -menu | -panel] for any other app below |\n"
+      "                        romm-setup | romm-error | low-power[-about | -game]\n"
       "  --press a,b,x,right   scripted inputs, with --demo or --dev: up down left right a b x y lb rb start home,\n"
       "                        wait:SECS, settle (loading, installs and games are done),\n"
       "                        type:TEXT (into the on-screen keyboard), shot:FILE.png,\n"
       "                        pad:+a pad:-a pad:lefttrigger=1 pad:unplug (a pretend controller)\n"
       "  --dev                 let --press drive a real (non-demo) run, then quit\n"
-      "  --app NAME            open an app straight away, skipping Zonto sign-in (development): jellyfin |\n"
-      "                        chiaki | orbit\n"
+      "  --app NAME            open an app straight away (installing it first), skipping Zonto sign-in, for\n"
+      "                        development: jellyfin | chiaki | orbit | romm | genki | netflix | prime-video |\n"
+      "                        disney-plus\n"
       "  --fake-game PATH      with --demo: really run this executable for native launches (overlay testing)\n"
       "  --ui-lint             exit 3 if a key prompt overlaps text, a button or another prompt\n"
       "  --shot FILE.png       render a few frames, save a screenshot, exit\n"
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
     if (a == "--help" || a == "-h") { usage(); return 0; }
+    else if (a == "--version") { std::puts(VOS_VERSION); return 0; }
     else if (a == "--windowed") o.windowed = true;
     else if (a == "--fullscreen") o.fullscreen = true;
     else if (a == "--demo") o.demo = true;

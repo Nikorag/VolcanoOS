@@ -1,0 +1,43 @@
+name: Release Volcano OS
+
+# Publishes the software that consoles download to update themselves (src/updater.hpp). To make a release:
+#   1. set the new version in CMakeLists.txt and commit
+#   2. git tag v0.3.0 && git push origin v0.3.0
+# Consoles look for new releases twice a day. Text written in the release's description on GitHub is shown there.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The same processor and the same Debian as the card image, so the libraries match.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    container: debian:trixie
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config git ca-certificates gh libegl1 \
+            libsdl2-dev libsdl2-ttf-dev libsdl2-image-dev libcurl4-openssl-dev libarchive-dev
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the version and the image level
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          packaging/console/check-release.sh "$GITHUB_REF_NAME"
+
+      - name: Build
+        run: packaging/console/bundle.sh dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --verify-tag --title "Volcano OS ${GITHUB_REF_NAME#v}" --generate-notes

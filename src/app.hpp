@@ -30,11 +30,13 @@
 #include "overlay.hpp"
 #include "padmouse.hpp"
 #include "pages.hpp"
+#include "pointer.hpp"
 #include "prefs.hpp"
 #include "runner.hpp"
 #include "sfx.hpp"
 #include "sysctl.hpp"
 #include "system_pages.hpp"
+#include "updater.hpp"
 #include "widgets.hpp"
 #include "util.hpp"
 #include "webview.hpp"
@@ -116,8 +118,8 @@ class App {
     bool signedIn = false;
     std::vector<CcItem> items;
   };
-  enum CcId { CcStore = 1, CcDownloads, CcInbox, CcAchievements, CcSocial, CcProfile, CcRefresh, CcNetwork, CcBluetooth, CcSettings, CcSignOut, CcPower };
-  enum class PanelRow { Resume, Type, Volume, Switch, Quit };
+  enum CcId { CcStore = 1, CcApps, CcDownloads, CcInbox, CcAchievements, CcSocial, CcProfile, CcRefresh, CcNetwork, CcBluetooth, CcSettings, CcSignOut, CcPower };
+  enum class PanelRow { Resume, Type, Mouse, Volume, Switch, Quit };
   enum class SessionKind { None, Native, WebGame, App };
   struct Session {
     SessionKind kind = SessionKind::None;
@@ -195,18 +197,29 @@ class App {
   void initApps();
   static bool isAppSlug(const std::string& slug) { return slug.rfind("app:", 0) == 0; }
   AppModule* appFor(const std::string& slug) const;
+  bool onHome(const std::string& slug) const;
+  std::vector<AppCard> appCards() const;
   void openApp(AppModule* app);
+  bool appsPageOpen() const { return screen_ == Screen::Hub && hub_->view() == HubPages::View::Apps; }  // it shows how installs are doing
+  void showApp(AppModule* app);  // its screen, and where leaving it goes
+  void leaveApp();
   bool launchApp(const AppLaunch& l);
   void stopApp();
   std::string appProfile_;  // the browser profile of the running app, if it runs in a browser
   void appendApps(std::vector<GameEntry>& g) const;
   void openAppMenu(const GameEntry& g);
   void uninstallApp(const std::string& slug, bool forget);
+  void pollUpdater(double now);      // Volcano OS itself
   void checkAppUpdates(bool asked);  // asks each installed app's project whether there is a newer release
   bool newer(const GameEntry& g, const Installed& in) const;  // is g.build an update for what's on disk?
+  void startTyping();  // on-screen keyboard over the running app
   void typeIntoSession(double now);
+  void setPointer(bool on);  // the controller as a mouse, for the running app
   std::map<std::string, BuildInfo> appLatest_;  // by slug, once known
   double appCheckAt_ = -1e9;
+  double updateCheckAt_ = 0;  // when to look for a new Volcano OS next
+  std::string updateTold_;    // the version the player has been told about
+  bool healthy_ = false;      // this version has been running long enough to trust it
   std::string typeText_;   // waiting for the overlay to get out of the way
   std::atomic<int> sessionNo_{0};  // counts sessions that have ended, for the thread that types
   double typeAt_ = 0;
@@ -274,6 +287,7 @@ class App {
   std::unique_ptr<Pool> pool_;
   Api api_;
   std::unique_ptr<Installer> installer_;
+  std::unique_ptr<Updater> updater_;
   std::unique_ptr<Art> art_;
   std::unique_ptr<Pages> pages_;
   std::unique_ptr<SystemPages> sys_;
@@ -284,6 +298,7 @@ class App {
   AppModule* activeApp_ = nullptr;   // the app whose screen is open
   AppModule* sessionApp_ = nullptr;  // the app whose player process is running
   Screen sysReturn_ = Screen::Home;  // where Back from the system screen goes
+  Screen appReturn_ = Screen::Home;  // the same for an app's screen: Home or the Apps page
   Osk osk_;
   Background bg_;
   SignInFlow signin_;
@@ -293,6 +308,8 @@ class App {
   std::string qrFor_;
   std::unique_ptr<WebView> web_;
   GameProcess proc_;
+  Pointer pointer_;  // open = the running app has the controller as its mouse
+  bool pointerWaits_ = false;  // until every button is up: a press that was meant for something else
 
   bool running_ = true;
   bool fullscreen_ = true;

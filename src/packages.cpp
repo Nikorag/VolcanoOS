@@ -101,6 +101,41 @@ Result<BuildDownload> parseGithubRelease(const std::string& body, const std::str
   return fail("Release " + tag + " has no download for this device", 404);
 }
 
+Result<BuildDownload> parsePackageIndex(const std::string& index, const std::string& name, const std::string& archive) {
+  size_t at = index.rfind("Package: " + name + "\n", 0) == 0 ? 0 : index.find("\nPackage: " + name + "\n");
+  if (at == std::string::npos) return fail("It isn't in the package archive any more", 404);
+  if (index[at] == '\n') ++at;
+  const std::string entry = index.substr(at, index.find("\n\n", at) - at) + "\n";
+  auto field = [&](const char* k) {
+    const std::string key = std::string("\n") + k + ": ";
+    const size_t i = entry.find(key);
+    return i == std::string::npos ? std::string() : trim(entry.substr(i + key.size(), entry.find('\n', i + 1) - i - key.size()));
+  };
+  Result<BuildDownload> r;
+  const std::string version = field("Version"), file = field("Filename");
+  r.value.info.version = version.substr(0, version.find_first_of("+-~"));  // the part that isn't about the packaging
+  r.value.info.sha256 = sha256Digest("sha256:" + field("SHA256"));
+  r.value.info.sizeBytes = std::strtoull(field("Size").c_str(), nullptr, 10);
+  if (r.value.info.version.empty() || r.value.info.sha256.empty() || !r.value.info.sizeBytes || file.empty() || file.find("..") != std::string::npos)
+    return fail("Unreadable package information");
+  r.value.url = archive + "/" + file;
+  r.ok = true;
+  r.status = 200;
+  return r;
+}
+
+Result<BuildDownload> piPackage(const std::string& name, const std::string& exePath) {
+  const std::string archive = baseUrl("VOS_PI_ARCHIVE", "https://archive.raspberrypi.com/debian");
+  HttpRequest rq;
+  rq.url = archive + "/dists/trixie/main/binary-arm64/Packages";
+  rq.timeoutSec = 60;
+  const HttpResponse r = httpRequest(rq);
+  if (!r.ok()) return fail(httpProblem(r, "Raspberry Pi's package archive"));
+  Result<BuildDownload> out = parsePackageIndex(r.body, name, archive);
+  out.value.info.exePath = exePath;
+  return out;
+}
+
 int layerForStep(const std::string& configJson, const std::string& step) {
   const json j = json::parse(configJson, nullptr, false);
   auto h = j.is_object() ? j.find("history") : j.end();

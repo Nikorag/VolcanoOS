@@ -732,7 +732,7 @@ void App::drawInfo(const GameEntry* g, double now) {
     status = prim.kind == Kind::Running ? "Running now" : "Ready";
     sub = "Status";
     sc = theme::ok;
-    if (p) c1.value = inst ? "App, v" + inst->version : "Optional app";
+    if (p && p->updates() && p->versionOf.empty() && inst) c1.value = "App, v" + inst->version;
     if (p && prim.kind == Kind::Unavailable) { status = "Not on this device"; sc = theme::faint; }
     else if (p && !inst) { status = "Not installed"; sc = theme::text; sub = "About " + humanBytes(p->approxBytes); }
     else if (p && inst && newer(*g, *inst)) { status = "Update ready"; sc = theme::ember; sub = "Version " + g->build.version; }
@@ -1102,19 +1102,21 @@ void App::drawSession(double now) {
   drawMark(W / 2, H * 0.28f, 84, now);
   TextStyle a = mono(16, theme::magma, 8);
   a.align = Align::Center;
-  gfx_.text("NOW PLAYING", W / 2, H * 0.38f, a);
+  const bool app = sess_.kind == SessionKind::App;
+  gfx_.text(app ? "OPENING" : "NOW PLAYING", W / 2, H * 0.38f, a);
   TextStyle t = head(84, theme::text, 3);
   t.align = Align::Center;
   std::string name = gfx_.ellipsize(upper(sess_.name), t, W - 300);
   shadowText(gfx_, name, W / 2, H * 0.43f, t, 3);
   TextStyle e = mono(30, theme::ember, 6);
   e.align = Align::Center;
-  gfx_.text(elapsedText(now - sess_.start), W / 2, H * 0.60f, e);
+  if (!app) gfx_.text(elapsedText(now - sess_.start), W / 2, H * 0.60f, e);
 
-  const char* hint = "HOLD START + SELECT FOR THE VOLCANO OS MENU";
-  TextStyle h = mono(15, theme::dim, 4);
+  // An app covers this in a moment, and has no button of its own for going back: say it where it can be read.
+  const char* hint = app ? "To quit, hold Start + Select" : "HOLD START + SELECT FOR THE VOLCANO OS MENU";
+  TextStyle h = app ? head(32, theme::text, 0) : mono(15, theme::dim, 4);
   h.align = Align::Center;
-  gfx_.text(hint, W / 2, H * 0.72f, h);
+  gfx_.text(hint, W / 2, H * (app ? 0.60f : 0.72f), h);
   if (!gameStatus_.empty()) {
     TextStyle st = head(26, theme::ember, 2, false);
     st.align = Align::Center;
@@ -1197,9 +1199,10 @@ void App::drawPanel(Gfx& g, double now) {
     switch (r) {
       case PanelRow::Resume: return isApp ? "Resume" : "Resume game";
       case PanelRow::Type: return "Type text";
+      case PanelRow::Mouse: return pointer_.isOpen() ? "Mouse: on" : "Mouse: off";
       case PanelRow::Volume: return panelAudio_.muted ? "Volume, muted" : "Volume";
       case PanelRow::Switch: return "Switch to Volcano OS";
-      default: return web ? "Exit to Volcano OS" : quitArmed_ ? "Press again to stop" : isApp ? "Stop playing" : "Quit game";
+      default: return web ? "Exit to Volcano OS" : isApp ? "Quit " + sess_.name : quitArmed_ ? "Press again to quit" : "Quit game";
     }
   };
   float y = py + 190;

@@ -5,12 +5,11 @@
 install -d "${ROOTFS_DIR}/usr/src/volcano"
 cp -a files/volcano-src/. "${ROOTFS_DIR}/usr/src/volcano/"
 
-cp -a files/egl "${ROOTFS_DIR}/usr/src/volcano-egl"
-
 install -m 644 files/volcano.service "${ROOTFS_DIR}/etc/systemd/system/volcano.service"
 install -d "${ROOTFS_DIR}/usr/libexec/volcano"
 install -m 755 files/volcano-session "${ROOTFS_DIR}/usr/libexec/volcano/session"
-install -m 755 files/volcano-screen "${ROOTFS_DIR}/usr/libexec/volcano/screen"
+# How far the system itself has got: a software update says which level it needs (src/updater.hpp).
+install -m 644 files/volcano-image "${ROOTFS_DIR}/etc/volcano-image"
 install -m 755 files/volcano-health "${ROOTFS_DIR}/usr/libexec/volcano/health"
 install -m 644 files/volcano-health.service "${ROOTFS_DIR}/etc/systemd/system/volcano-health.service"
 install -m 755 files/xdg-open "${ROOTFS_DIR}/usr/local/bin/xdg-open"

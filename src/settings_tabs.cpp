@@ -6,6 +6,7 @@
 #include <ctime>
 
 #include "prefs.hpp"
+#include "cmd.hpp"
 #include "system_pages.hpp"
 
 namespace vos {
@@ -534,7 +535,10 @@ bool SystemPages::handleAbout(Action a) {
   const std::vector<int> buttons = powerButtons();
   const int kButtons = static_cast<int>(buttons.size());
   if (a == Action::Left || a == Action::Right || a == Action::Up || a == Action::Down) {
-    const int s = std::max(0, std::min(kButtons - 1, aSel_ + ((a == Action::Right || a == Action::Down) ? 1 : -1)));
+    int s = aSel_;
+    if (a == Action::Up) s = canUpdate() ? kUpdate : 0;
+    else if (a == Action::Down) s = std::max(0, aSel_);
+    else if (aSel_ != kUpdate) s = std::max(0, std::min(kButtons - 1, aSel_ + (a == Action::Right ? 1 : -1)));
     if (s != aSel_) {
       aSel_ = s;
       h_.tick();
@@ -542,6 +546,10 @@ bool SystemPages::handleAbout(Action a) {
     return false;
   }
   if (a != Action::Accept) return false;
+  if (aSel_ == kUpdate) {
+    updateButton();
+    return false;
+  }
   const int id = buttons[static_cast<size_t>(std::min(aSel_, kButtons - 1))];
   if (id == 2) {
     if (h_.quit) h_.quit();
@@ -565,8 +573,95 @@ bool SystemPages::handleAbout(Action a) {
   return false;
 }
 
+// What a release says about itself, short enough for a line in a menu: its first line of plain text.
+static std::string releaseLine(const SystemRelease& r) {
+  for (const std::string& l : lines(r.notes)) {
+    std::string t;
+    for (char c : trim(l))
+      if (c != '*' && c != '`') t += c;
+    t = trim(t);
+    if (t.rfind("- ", 0) == 0) t = t.substr(2);
+    if (!t.empty() && t[0] != '#' && l.find("](") == std::string::npos && l.find("://") == std::string::npos) return t;
+  }
+  return {};
+}
+
+void SystemPages::updateButton() {
+  Updater& u = *h_.updater;
+  const SystemRelease r = u.available();
+  const std::string size = r.size ? humanBytes(r.size) + " to download" : "";
+  auto go = [this] {
+    h_.updater->download([this](bool done) {
+      if (done) ok("The update is ready. Restart to use it.");
+      else if (!h_.updater->error().empty()) bad(h_.updater->error());
+    });
+  };
+  auto check = [this] {
+    h_.updater->check([this](bool worked) {
+      if (!worked) return bad(h_.updater->error());
+      if (!h_.updater->available() && !h_.updater->needsImage()) ok("Volcano OS is up to date");  // otherwise the page says so
+    });
+  };
+  // Running an update, so there is a version in the card image to go back to.
+  auto back = [this] {
+    h_.confirm("GO BACK TO THE CARD'S OWN VERSION?", "Restarts as the version this card was flashed with. Your games, apps and settings stay, and you can update again later.", "GO BACK", [this] {
+      if (h_.updater->useBuiltIn()) h_.restartUpdated();
+      else bad("That didn't work. Try again.");
+    });
+  };
+  switch (u.state()) {
+    case Updater::State::Checking: return;
+    case Updater::State::Downloading:
+      return h_.menu("Updating Volcano OS", {{"Keep going", ""}, {"Stop the download", "", true, true}}, [this](int i) {
+        if (i == 1) h_.updater->cancel();
+      });
+    case Updater::State::Ready:
+      return h_.menu("Volcano OS " + r.version + " is ready", {{"Restart now", "It takes a few seconds"}, {"Later", "It's used from the next start on"}}, [this](int i) {
+        if (i == 0) h_.restartUpdated();
+      });
+    case Updater::State::Idle: break;
+  }
+  if (!r && !u.fromUpdate()) return check();
+  std::vector<ui::MenuChoice> m = {{"Check for updates", ""}};
+  if (r) {
+    const std::string what = releaseLine(r);
+    m[0] = {"Install it", size + (size.empty() || what.empty() ? "" : "  \xC2\xB7  ") + what};
+  }
+  if (u.fromUpdate()) m.push_back({"Go back to the card's own version", ""});
+  h_.menu(r ? "Volcano OS " + r.version : "Volcano OS " VOS_VERSION, m, [r, go, check, back](int i) {
+    if (i == 1) return back();
+    r ? go() : check();
+  });
+}
+
+void SystemPages::drawUpdateButton(float x, float y, float w, float h, double now) {
+  const Updater& u = *h_.updater;
+  const bool on = !railFocus_ && aSel_ == kUpdate, offer = u.available() && u.state() != Updater::State::Downloading;
+  g_.rrect(x, y, w, h, h / 2, offer ? theme::magma : Color(255, 244, 236, on ? 23 : 10));
+  if (on) ui::focusRing(g_, x, y, w, h, h / 2);
+  else if (!offer) g_.rrectLine(x, y, w, h, h / 2, 1.2f, theme::line);
+  std::string s = "Check for updates";
+  switch (u.state()) {
+    case Updater::State::Checking: s = "Checking"; break;
+    case Updater::State::Downloading: {
+      const int pc = static_cast<int>(u.progress() * 100);
+      s = pc >= 100 ? "Checking the download" : "Downloading " + std::to_string(pc) + "%";
+      break;
+    }
+    case Updater::State::Ready: s = "Restart to update"; break;
+    case Updater::State::Idle:
+      if (u.available()) s = "Install " + u.available().version;
+      break;
+  }
+  const Color c = offer ? Color(255, 255, 255) : theme::text;
+  const TextStyle t = ui::label(20, c, true, Align::Center);
+  s = g_.ellipsize(s, t, w - 72);
+  g_.text(s, x + w / 2, y + h / 2 - g_.measure(s, t).y / 2, t);
+  if (u.state() == Updater::State::Checking || u.state() == Updater::State::Downloading) ui::spinner(g_, x + 30, y + h / 2, 9, now);
+}
+
 void SystemPages::drawAbout(double now, PadStyle st) {
-  (void)now; (void)st;
+  (void)st;
   const float x0 = kMainX, w = g_.W() - kHomeM - kMainX;
   float y = kMainTop;
   card(g_, x0, y, w, 150, 32);
@@ -575,7 +670,9 @@ void SystemPages::drawAbout(double now, PadStyle st) {
   g_.text("Volcano OS", tx, y + 32, ui::label(34, theme::text));
   std::string about = "Version " VOS_VERSION;
   if (!stats_.model.empty()) about += "  \xC2\xB7  " + stats_.model;
-  g_.text(g_.ellipsize(about, ui::label(20, theme::dim, false), w - (tx - x0) - 34), tx, y + 84, ui::label(20, theme::dim, false));
+  const float ubw = canUpdate() ? 320 : 0;
+  if (ubw > 0) drawUpdateButton(x0 + w - 34 - ubw, y + 43, ubw, 64, now);
+  g_.text(g_.ellipsize(about, ui::label(20, theme::dim, false), w - (tx - x0) - 34 - (ubw > 0 ? ubw + 24 : 0)), tx, y + 84, ui::label(20, theme::dim, false));
   y += 150 + 16;
 
   const float gap = 14, cw = (w - 2 * gap) / 3;
@@ -611,6 +708,10 @@ void SystemPages::drawAbout(double now, PadStyle st) {
   y += 2 * (98 + gap);
   if (weak) {
     const std::string tip = "Use a " + supplyAdvice(stats_.model) + " supply. A weak one slows the console down and can corrupt saves.";
+    g_.text(g_.ellipsize(tip, ui::label(18, theme::warn, false), w - 16), x0 + 8, y, ui::label(18, theme::warn, false));
+  }
+  else if (canUpdate() && h_.updater->needsImage()) {
+    const std::string tip = "Volcano OS " + h_.updater->needsImage().version + " is out, but needs the card to be flashed again. See github.com/Nikorag/VolcanoOS.";
     g_.text(g_.ellipsize(tip, ui::label(18, theme::warn, false), w - 16), x0 + 8, y, ui::label(18, theme::warn, false));
   }
   else
