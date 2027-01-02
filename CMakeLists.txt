@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ZontoVolcano VERSION 0.1.0 LANGUAGES C CXX)
+project(ZontoVolcano VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,6 +62,11 @@ set(VOS_SOURCES
   src/packages.cpp
   src/webhost.cpp
   src/ext_apps.cpp
+  src/web_apps.cpp
+  src/romm_app.cpp
+  src/web_util.cpp
+  src/pointer.cpp
+  src/updater.cpp
   src/ini.cpp
 )
 if(APPLE)
@@ -114,7 +119,7 @@ if(BUILD_TESTING)
   add_executable(vos_tests EXCLUDE_FROM_ALL tests/unit_tests.cpp
     src/util.cpp src/sha256.cpp src/http.cpp src/api.cpp src/qr.cpp src/extract.cpp src/hub_data.cpp
     src/prefs.cpp src/sfx.cpp src/cmd.cpp src/netctl.cpp src/sysctl.cpp
-    src/ini.cpp src/packages.cpp src/webhost.cpp src/runner.cpp)
+    src/ini.cpp src/packages.cpp src/webhost.cpp src/runner.cpp src/web_util.cpp src/pointer.cpp src/updater.cpp)
   target_include_directories(vos_tests PRIVATE src third_party ${LibArchive_INCLUDE_DIRS})
   target_compile_definitions(vos_tests PRIVATE VOS_VERSION="${PROJECT_VERSION}" VOS_TEST_DIR="${CMAKE_SOURCE_DIR}/tests"
     VOS_ASSET_DIR="${CMAKE_SOURCE_DIR}/assets")

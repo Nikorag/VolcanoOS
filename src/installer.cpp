@@ -117,7 +117,8 @@ bool Installer::start(const std::string& slug, const std::string& name, const Bu
   j->total.store(expected.sizeBytes);
   j->worker = std::thread([this, j, expected, source = std::move(source)] {
     if (!waitTurn(j)) return finish(j, InstallJob::Cancelled, "Cancelled");
-    if (demo_) runDemo(j, expected);
+    if (source.format == InstallSource::Local) runLocal(j);
+    else if (demo_) runDemo(j, expected);
     else runJob(j, expected, source);
   });
   return true;
@@ -230,6 +231,44 @@ static bool hoist(const fs::path& dir, const std::string& sub) {
   fs::remove_all(dir, ec);
   fs::rename(tmp, dir, ec);
   return !ec;
+}
+
+// A .deb is an `ar` archive whose data.tar.* holds the files.
+static ExtractResult unpackDeb(const fs::path& file, const fs::path& dest, InstallJob& job) {
+  const fs::path outer = dest.string() + ".deb";
+  std::error_code ec;
+  fs::remove_all(outer, ec);
+  ExtractResult x = extractArchive(file, outer, {}, &job.cancel);
+  if (x.ok) {
+    fs::path data;
+    for (auto& e : fs::directory_iterator(outer, ec))
+      if (e.path().filename().string().rfind("data.tar", 0) == 0) data = e.path();
+    if (data.empty()) {
+      x.ok = false;
+      x.error = "the package has no files in it";
+    } else {
+      job.done.store(0);
+      job.total.store(static_cast<uint64_t>(fs::file_size(data, ec)));
+      x = extractArchive(data, dest, [&](uint64_t consumed) { job.done.store(consumed); }, &job.cancel);
+    }
+  }
+  fs::remove_all(outer, ec);
+  return x;
+}
+
+static bool recordInstall(const Installed& t) {
+  const json m = {{"slug", t.slug}, {"version", t.version}, {"exePath", t.exePath}, {"launchArgs", t.launchArgs}, {"sha256", t.sha256}};
+  return writeFileAtomic(t.root() / "manifest.json", m.dump(2));
+}
+
+void Installer::runLocal(const std::shared_ptr<InstallJob>& job) {
+  job->phase.store(InstallJob::Finalizing);
+  Installed t;
+  t.slug = job->slug;
+  t.version = "1";
+  t.exePath = "app.json";  // scan() wants a file to find; there is nothing to say in it
+  if (!demo_ && (!writeFileAtomic(t.executable(), "{}") || !recordInstall(t))) return finish(job, InstallJob::Failed, "Could not record the install.");
+  finish(job, InstallJob::Done, "Installed", &t);
 }
 
 void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected, const InstallSource& source) {
@@ -363,6 +402,8 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected, cons
     x.cancelled = job->cancel.load();
     x.ok = x.error.empty() && !x.cancelled;
     keep = "squashfs-root";
+  } else if (source.format == InstallSource::Deb) {
+    x = unpackDeb(part, incoming, *job);
   } else {
     x = extractArchive(part, incoming, [&](uint64_t consumed) { job->done.store(consumed); }, &job->cancel);
   }
@@ -403,9 +444,7 @@ void Installer::runJob(std::shared_ptr<InstallJob> job, BuildInfo expected, cons
     fs::remove_all(incoming, ec);
     return finish(job, InstallJob::Failed, "Could not move the install into place: " + ec.message());
   }
-  json m = {{"slug", slug},           {"version", target.version},       {"exePath", target.exePath},
-            {"launchArgs", target.launchArgs}, {"sha256", target.sha256}};
-  if (!writeFileAtomic(root / "manifest.json", m.dump(2)))
+  if (!recordInstall(target))
     return finish(job, InstallJob::Failed, "Could not record the install.");
 
   // The new version is live: drop the old ones and the archive.

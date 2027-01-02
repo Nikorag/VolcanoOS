@@ -13,6 +13,8 @@
 #include "ext_apps.hpp"
 #include "jellyfin_app.hpp"
 #include "packages.hpp"
+#include "romm_app.hpp"
+#include "web_apps.hpp"
 #include "json.hpp"
 #include "tokenstore.hpp"
 #include "widgets.hpp"
@@ -208,6 +210,15 @@ int App::run() {
   };
   sh.resetConsole = [this] { resetConsole(); };
   sh.quit = [this] { running_ = false; };
+  updater_ = std::make_unique<Updater>(*pool_, main_, opt_.demo);
+  sh.updater = updater_.get();
+  sh.restartUpdated = [this] {
+    if (sess_.kind != SessionKind::None) return toast("CLOSE " + upper(sess_.name) + " FIRST", theme::warn);
+    for (auto& j : installer_->jobs())
+      if (j->active()) return toast("WAIT FOR DOWNLOADS TO FINISH FIRST", theme::warn);
+    if (opt_.demo) return toast("DEMO: WOULD RESTART", theme::ok);
+    running_ = false;  // the system starts the launcher again, and that picks the version
+  };
   sys_ = std::make_unique<SystemPages>(gfx_, *netctl_, *sysctl_, *pool_, main_, std::move(sh));
   HubPages::Hooks hh;
   hh.toast = [this](const std::string& t, Color c) { toast(t, c, 5); };
@@ -242,6 +253,10 @@ int App::run() {
     if (sess_.slug == slug) return toast("CLOSE IT FIRST", theme::warn);
     if (const GameEntry* g = gameBySlug(slug)) install(*g);
   };
+  hh.apps = [this] { return appCards(); };
+  hh.appMenu = [this](const std::string& slug) {
+    if (const GameEntry* g = gameBySlug(slug)) openAppMenu(*g);
+  };
   hub_ = std::make_unique<HubPages>(gfx_, api_, *art_, *installer_, *pool_, main_, std::move(hh));
   bg_.init();
   input_.init();
@@ -264,7 +279,7 @@ int App::run() {
     for (auto& g : games_)
       if (g.slug == slug) name = g.name;
     if (ok) {
-      toast(upper(name) + (isAppSlug(slug) ? " IS INSTALLED" : " IS READY TO PLAY"), theme::ok);
+      if (!appsPageOpen()) toast(upper(name) + (isAppSlug(slug) ? " IS INSTALLED" : " IS READY TO PLAY"), theme::ok);
       if (const Installed* in = installer_->installed(slug); in && isAppSlug(slug)) {
         BuildInfo& b = appLatest_[slug];  // what the install found may be newer than the last check
         b.version = in->version;
@@ -273,6 +288,7 @@ int App::run() {
       }
       input_.tick(0.5f, 80);
       syncDevice();
+      if (!opt_.app.empty() && slug == "app:" + opt_.app && screen_ == Screen::Home) openApp(appFor(slug));
     } else if (cancelled) {
       toast("INSTALL CANCELLED", theme::dim);
     } else {
@@ -375,7 +391,8 @@ int App::run() {
 
     // While a game has the screen, F10 (read straight from the keyboard device) opens the Volcano OS menu.
     input_.setBackgroundHotkey(!opt_.demo && sess_.kind != SessionKind::None && !windowFocused_);
-    input_.setExclusive(overlayWin_ && sess_.kind != SessionKind::None && (panel_ || osk_.isOpen()));
+    // The controller is the menu's alone while that is open, and a mouse and nothing else while it is one.
+    input_.setExclusive(sess_.kind != SessionKind::None && (pointer_.isOpen() || (overlayWin_ && (panel_ || osk_.isOpen()))));
     input_.update(now);
     Action a;
     while (input_.poll(a)) handleAction(a);
@@ -383,7 +400,22 @@ int App::run() {
     pollSession(now);
     pollInbox(now);
     pollPower(now);
+    pollUpdater(now);
     if (screen_ == Screen::App && activeApp_ && sess_.kind == SessionKind::None) activeApp_->tick(now);
+    if (pointer_.isOpen()) {
+      const Input::PadInfo pad = Pointer::merge(input_.pads());
+      pointerWaits_ = panel_ || osk_.isOpen() || (pointerWaits_ && pad.buttons);
+      if (pointerWaits_) pointer_.release();
+      else pointer_.update(pad, now);
+    }
+    if (pointer_.isOpen() && !mainFocused_) {
+      // A mouse has to be smooth, and nobody can see the launcher's own window now: skip drawing it, which
+      // would also hold us up (a covered window only gets its turn now and then).
+      renderOverlay(now);
+      ++frameNo_;
+      SDL_Delay(8);
+      continue;
+    }
 
     if (!opt_.shotPath.empty()) {
       // Off-screen, so the picture is exactly --size whatever the window or display did to it.
@@ -422,6 +454,7 @@ int App::run() {
   pool_.reset();
   hub_.reset();
   installer_.reset();
+  updater_.reset();
   sys_.reset();
   pages_.reset();
   shutdownOverlay();
@@ -530,7 +563,8 @@ void App::boot() {
     if (opt_.screen == "profile") openPage(PageTab::Profile);
     if (opt_.screen == "wifi") openSystem(SysTab::Wifi);
     if (opt_.screen == "bluetooth") openSystem(SysTab::Bluetooth);
-    if (opt_.screen == "about" || opt_.screen == "low-power-about") openSystem(SysTab::About);
+    if (opt_.screen.rfind("about-", 0) == 0) updater_->demoScreen(opt_.screen.substr(6));
+    if (opt_.screen.rfind("about", 0) == 0 || opt_.screen == "low-power-about") openSystem(SysTab::About);
     if (opt_.screen == "sound") openSystem(SysTab::Sound);
     if (opt_.screen == "display") openSystem(SysTab::Display);
     if (opt_.screen == "storage") openSystem(SysTab::Storage);
@@ -547,6 +581,10 @@ void App::boot() {
       panelDemo_ = true;
       openPanel();
     }
+    if (opt_.screen == "apps") {
+      hub_->openApps();
+      openHub();
+    }
     for (const char* n : {"game", "game-achievements", "game-boards", "game-notes", "game-servers", "store", "product", "product-buy", "inbox", "downloads"})
       if (opt_.screen == n) {
         hub_->demoScreen(n);
@@ -558,15 +596,17 @@ void App::boot() {
         a->demoScreen(opt_.screen.size() > 9 ? opt_.screen.substr(9) : "");
       }
     }
-    for (const char* id : {"chiaki", "orbit"}) {  // ID | ID-problem | ID-tile | ID-menu | ID-panel
-      const std::string n = id, slug = "app:" + n;
+    for (auto& app : apps_) {  // ID | ID-problem | ID-tile (its place on the Apps page) | ID-menu | ID-panel | ...
+      if (!app->package()) continue;
+      const std::string n = app->info().id, slug = "app:" + n;
       if (opt_.screen.rfind(n, 0) != 0) continue;
       const std::string what = opt_.screen.size() > n.size() + 1 ? opt_.screen.substr(n.size() + 1) : "";
       const GameEntry* g = gameBySlug(slug);
       AppModule* a = appFor(slug);
       if (!a || !g) continue;
       if (what == "tile" || what == "menu") {
-        selectSlug(slug);
+        hub_->openApps(slug);
+        openHub();
         if (what == "menu") openAppMenu(*g);
       } else if (what == "panel") {
         sess_.kind = SessionKind::App;
@@ -577,8 +617,7 @@ void App::boot() {
         panelDemo_ = true;
         openPanel();
       } else {
-        activeApp_ = a;
-        screen_ = Screen::App;
+        showApp(a);
         a->demoScreen(what);
       }
     }
@@ -586,7 +625,10 @@ void App::boot() {
   }
   if (!opt_.app.empty()) {  // development: straight into an app, no Zonto account needed
     screen_ = Screen::Home;
-    if (AppModule* a = appFor("app:" + opt_.app)) openApp(a);
+    const std::string slug = "app:" + opt_.app;
+    AppModule* a = appFor(slug);
+    if (a && a->package() && !installer_->installed(slug)) installer_->start(slug, a->info().name, {}, a->package()->source);  // opens when done
+    else if (a) openApp(a);
     else logf("--app: no such app '%s'", opt_.app.c_str());
     return;
   }
@@ -770,6 +812,7 @@ void App::rebuildView() {
     const GameEntry& g = games_[i];
     bool ok = true;
     const bool isApp = isAppSlug(g.slug);
+    if (isApp && !onHome(g.slug)) continue;  // it's on the Apps page
     if (filter_ == Filter::Installed) ok = !isApp && installer_->installed(g.slug) != nullptr;
     else if (filter_ == Filter::Web) ok = !isApp && g.isWeb();
     else if (filter_ == Filter::Apps) ok = isApp;
@@ -779,6 +822,12 @@ void App::rebuildView() {
   if (!keep.empty())
     for (size_t i = 0; i < view_.size(); ++i)
       if (games_[view_[i]].slug == keep) sel_ = static_cast<int>(i);
+}
+
+// Home has the apps that are ready to use. The rest wait on the Apps page.
+bool App::onHome(const std::string& slug) const {
+  const AppModule* a = appFor(slug);
+  return a && (!a->package() || installer_->installed(slug));
 }
 
 const GameEntry* App::gameBySlug(const std::string& slug) const {
@@ -981,7 +1030,7 @@ void App::doPrimary(const GameEntry& g) {
 void App::install(const GameEntry& g) {
   const AppModule* app = appFor(g.slug);
   if (!installer_->start(g.slug, g.name, g.build, app && app->package() ? app->package()->source : InstallSource{})) return;
-  toast((installer_->installed(g.slug) ? "UPDATING " : "INSTALLING ") + upper(g.name), theme::ember, 3);
+  if (!appsPageOpen()) toast((installer_->installed(g.slug) ? "UPDATING " : "INSTALLING ") + upper(g.name), theme::ember, 3);
 }
 
 void App::launchNative(const GameEntry& g) {
@@ -1010,7 +1059,7 @@ void App::launchNative(const GameEntry& g) {
     if (nowSeconds() < it->second.first) env.insert(env.end(), it->second.second.begin(), it->second.second.end());
     joinEnv_.erase(it);
   }
-  // The console image has a libEGL that gets Godot games past a gap in the current driver (egl.c there).
+  // The console image has a libEGL that gets Godot games past a gap in the current driver (packaging/console/egl).
   if (const char* libs = std::getenv("VOS_GAME_LIB_PATH"); libs && *libs) {
     const char* have = std::getenv("LD_LIBRARY_PATH");
     env.push_back({"LD_LIBRARY_PATH", have && *have ? std::string(libs) + ":" + have : std::string(libs)});
@@ -1146,6 +1195,7 @@ void App::endSession(bool crashed, int code) {
   ++sessionNo_;
   logf("session ended: %s (crashed=%d code=%d)", s.slug.c_str(), crashed ? 1 : 0, code);
   input_.setGuideReserved(false);
+  setPointer(false);
   typeText_.clear();
   if (osk_.isOpen()) osk_.cancel();  // it was for the app that has just gone
   // The presses that closed the game (or were meant for it a moment ago) must not land on the shelf.
@@ -1237,7 +1287,8 @@ void App::handleAction(Action a) {
   if (sess_.kind != SessionKind::None) {
     if (!panel_) {
       if (sess_.kind == SessionKind::App && a != Action::Home) {
-        if (sessionApp_) sessionApp_->sessionAction(a);  // the app drives its player with the controller
+        if (pointer_.isOpen() && a == Action::X) startTyping();
+        else if (sessionApp_) sessionApp_->sessionAction(a);  // the app drives its player with the controller
         return;
       }
       if (a == Action::Home) {
@@ -1293,11 +1344,7 @@ void App::handleAction(Action a) {
     return;
   }
   if (screen_ == Screen::App) {
-    if (!activeApp_ || a == Action::Home || activeApp_->handle(a)) {
-      screen_ = Screen::Home;
-      screenSince_ = nowSeconds();
-      activeApp_ = nullptr;
-    }
+    if (!activeApp_ || a == Action::Home || activeApp_->handle(a)) leaveApp();
     return;
   }
   if (screen_ == Screen::Pages) {
@@ -1385,7 +1432,7 @@ void App::handleAction(Action a) {
 // ---- apps ------------------------------------------------------------------------------
 
 void App::initApps() {
-  AppContext ctx{gfx_, *art_, *pool_, main_, opt_.demo, {}, {}, {}, {}, {}, {}, {}, {}};
+  AppContext ctx{gfx_, *art_, *pool_, main_, opt_.demo, {}, {}, {}, {}, {}, {}, {}, {}, {}};
   ctx.toast = [this](const std::string& t, Color col) { toast(t, col, 5); };
   ctx.text = [this](const std::string& title, const std::string& init, size_t max, std::function<void(const std::string&)> done) {
     osk_.show(title, init, max, std::move(done));
@@ -1404,10 +1451,7 @@ void App::initApps() {
     return in ? in->versionDir() : fs::path();
   };
   ctx.leave = [this] {
-    if (screen_ != Screen::App) return;
-    screen_ = Screen::Home;
-    screenSince_ = nowSeconds();
-    activeApp_ = nullptr;
+    if (screen_ == Screen::App) leaveApp();
   };
   ctx.stop = [this] {
     if (sess_.kind != SessionKind::App) return;
@@ -1416,10 +1460,15 @@ void App::initApps() {
     proc_.terminate();
   };
   ctx.stopping = [this] { return stopAsked_; };
+  ctx.pointer = [this](bool on) {
+    if (sess_.kind == SessionKind::App) setPointer(on);
+  };
   appCtx_ = std::make_unique<AppContext>(std::move(ctx));
   apps_.push_back(std::make_unique<JellyfinApp>(*appCtx_));
   apps_.push_back(std::make_unique<ChiakiApp>(*appCtx_));
   apps_.push_back(std::make_unique<OrbitApp>(*appCtx_));
+  apps_.push_back(std::make_unique<RommApp>(*appCtx_));
+  for (auto& s : SiteApp::sites()) apps_.push_back(std::make_unique<SiteApp>(*appCtx_, s));
   if (opt_.demo)
     for (auto& a : apps_) a->loadDemo();
 }
@@ -1449,11 +1498,50 @@ void App::appendApps(std::vector<GameEntry>& g) const {
   }
 }
 
-void App::openApp(AppModule* app) {
-  if (!app) return;
+std::vector<AppCard> App::appCards() const {
+  std::vector<AppCard> out;
+  for (auto& a : apps_) {
+    const AppModule::Info i = a->info();
+    AppCard c;
+    c.slug = "app:" + i.id;
+    c.name = i.name;
+    c.tagline = i.tagline;
+    c.blurb = i.blurb;
+    c.artUrl = i.artUrl;
+    c.accent = i.accent;
+    if (const AppModule::Package* p = a->package()) {
+      const Installed* in = installer_->installed(c.slug);
+      const GameEntry* g = gameBySlug(c.slug);
+      c.installed = in != nullptr;
+      c.update = in && g && newer(*g, *in);
+      if (in && p->updates()) c.version = p->versionOf.empty() ? "version " + in->version : p->versionOf + " " + in->version;
+      c.credit = p->credit;
+      c.approxBytes = p->approxBytes;
+      if (!opt_.demo) c.unsupported = p->unsupported;
+    } else {
+      c.builtIn = true;
+    }
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
+void App::showApp(AppModule* app) {
+  appReturn_ = screen_ == Screen::Hub ? Screen::Hub : Screen::Home;
   activeApp_ = app;
   screen_ = Screen::App;
   screenSince_ = nowSeconds();
+}
+
+void App::leaveApp() {
+  screen_ = appReturn_;
+  screenSince_ = nowSeconds();
+  activeApp_ = nullptr;
+}
+
+void App::openApp(AppModule* app) {
+  if (!app) return;
+  showApp(app);
   app->open();
 }
 
@@ -1471,6 +1559,7 @@ bool App::launchApp(const AppLaunch& l) {
   sess_ = Session{SessionKind::App, "app:" + activeApp_->info().id, l.title, nowSeconds(), nowSeconds(), true};
   sessionApp_ = activeApp_;
   input_.setGuideReserved(sessionApp_->ownsGuideButton());
+  if (sessionApp_->pointer() == AppModule::PointerUse::On) setPointer(true);
   beginSession();
   input_.tick(0.4f, 60);
   return true;
@@ -1482,13 +1571,32 @@ bool App::newer(const GameEntry& g, const Installed& in) const {
   return isAppSlug(g.slug) ? packages::compareVersions(g.build.version, in.version) > 0 : g.build.version != in.version;
 }
 
+void App::pollUpdater(double now) {
+  if (opt_.demo || !updater_->supported()) return;
+  if (!healthy_ && now - startTime_ > 20) {
+    healthy_ = true;
+    updater_->markHealthy();
+  }
+  if (now < updateCheckAt_ || now - startTime_ < 15 || updater_->state() != Updater::State::Idle || sess_.kind != SessionKind::None) return;
+  updateCheckAt_ = now + 15 * 60;  // until it works
+  updater_->check([this](bool worked) {
+    if (!worked) return;
+    updateCheckAt_ = nowSeconds() + 12 * 3600;
+    const SystemRelease& r = updater_->available();
+    if (!r || r.version == updateTold_) return;
+    updateTold_ = r.version;
+    if (screen_ == Screen::System && sys_->tab() == SysTab::About) return;  // the button there has just changed
+    toast("Volcano OS " + r.version + " is available. Install it in Settings > System.", theme::ember, 8);
+  });
+}
+
 void App::checkAppUpdates(bool asked) {
   if (opt_.demo || offline_ || (!asked && nowSeconds() - appCheckAt_ < 6 * 3600)) return;
   appCheckAt_ = nowSeconds();
   for (auto& a : apps_) {
     const std::string slug = "app:" + a->info().id, name = a->info().name;
     const Installed* in = installer_->installed(slug);
-    if (!a->package() || !in || installer_->job(slug)) continue;  // nobody is asked about apps that aren't here
+    if (!a->package() || !a->package()->updates() || !in || installer_->job(slug)) continue;  // nobody is asked about apps that aren't here
     pool_->run<Result<BuildDownload>>(main_, a->package()->source.resolve, [this, slug, name, asked](Result<BuildDownload> r) {
       const Installed* now = installer_->installed(slug);
       if (!now) return;
@@ -1508,13 +1616,14 @@ void App::checkAppUpdates(bool asked) {
 }
 
 void App::uninstallApp(const std::string& slug, bool forget) {
-  const AppModule* app = appFor(slug);
+  AppModule* app = appFor(slug);
   if (!app || sess_.slug == slug || !installer_->uninstall(slug)) return;
   appLatest_.erase(slug);
   for (auto& g : games_)
     if (g.slug == slug) g.hasBuild = false;
   if (forget) {
     std::error_code ec;
+    app->forget();
     fs::remove_all(dataDir() / "app-data" / app->info().id, ec);
   }
   toast(upper(app->info().name) + " UNINSTALLED", theme::dim);
@@ -1536,12 +1645,14 @@ void App::openAppMenu(const GameEntry& g) {
   if (busy) menu_.items.push_back({"CANCEL INSTALL", "Keeps the download so you can resume", Cancel});
   if (!in && !busy) {
     const Primary p = primaryFor(g);
-    menu_.items.push_back({"INSTALL", p.kind == Kind::Unavailable ? app->package()->unsupported : "About " + humanBytes(app->package()->approxBytes), Primary_, p.enabled});
+    menu_.items.push_back({"INSTALL", p.kind == Kind::Unavailable ? app->package()->unsupported : app->package()->approxBytes ? "About " + humanBytes(app->package()->approxBytes) : "", Primary_, p.enabled});
   }
   if (in) menu_.items.push_back({"OPEN", "", Primary_});
-  if (in && !busy) {
-    if (newer(g, *in)) menu_.items.push_back({"UPDATE TO " + g.build.version, "You have " + in->version, Update, !offline_});
-    else menu_.items.push_back({"CHECK FOR AN UPDATE", "You have " + in->version, Check, !offline_});
+  if (in && !busy && app->package()->updates()) {
+    const std::string& of = app->package()->versionOf;
+    const std::string has = (of.empty() ? "" : of + " ") + in->version;
+    if (newer(g, *in)) menu_.items.push_back({"UPDATE TO " + g.build.version, "You have " + has, Update, !offline_});
+    else menu_.items.push_back({"CHECK FOR AN UPDATE", "You have " + has, Check, !offline_});
   }
   menu_.items.push_back({"HOW IT WORKS", "Setting it up, and what the buttons do", Guide});
   if (in && !busy) {
@@ -1557,9 +1668,7 @@ void App::openAppMenu(const GameEntry& g) {
       case Check: checkAppUpdates(true); break;
       case Cancel: installer_->cancel(slug); break;
       case Guide:
-        activeApp_ = app;
-        screen_ = Screen::App;
-        screenSince_ = nowSeconds();
+        showApp(app);
         app->openGuide();
         break;
       case Remove: uninstallApp(slug, false); break;
@@ -1692,6 +1801,7 @@ void App::resetConsole() {
   syncDevice();
   signOut();
   std::error_code ec;
+  for (auto& a : apps_) a->forget();
   for (const char* f : {"settings.json", "device.json", "jellyfin.json"}) fs::remove(dataDir() / f, ec);
   for (const char* d : {"art", "web-profile", "logs", "app-data"}) fs::remove_all(dataDir() / d, ec);
   prefs() = Prefs{};
@@ -1751,6 +1861,7 @@ void App::openControlCenter() {
   if (in) {
     const size_t ups = updates().size(), busy = installer_->jobs().size();
     cc_.items.push_back({"Store", CcStore, ui::Icon::Bag, online});
+    cc_.items.push_back({"Apps", CcApps, ui::Icon::Apps});
     cc_.items.push_back({busy ? "Downloading" : ups ? "Updates (" + std::to_string(ups) + ")" : "Downloads", CcDownloads, ui::Icon::Download});
     cc_.items.push_back({inboxCount_ ? "Inbox (" + std::to_string(inboxCount_) + ")" : "Inbox", CcInbox, ui::Icon::Bell});
     cc_.items.push_back({"Achievements", CcAchievements, ui::Icon::Trophy, online});
@@ -1809,6 +1920,7 @@ void App::handleControlCenter(Action a) {
       cc_.open = false;
       switch (it.id) {
         case CcStore: hub_->openStore(); openHub(); break;
+        case CcApps: hub_->openApps(); openHub(); break;
         case CcDownloads: hub_->openDownloads(); openHub(); break;
         case CcInbox: hub_->openInbox(); openHub(); break;
         case CcAchievements: openPage(PageTab::Achievements); break;
@@ -1939,6 +2051,7 @@ void App::closePanel(bool restoreGame) {
 std::vector<App::PanelRow> App::panelRows() const {
   std::vector<PanelRow> r = {PanelRow::Resume};
   if (sess_.kind == SessionKind::App && sessionApp_ && !sessionApp_->typeSteps().empty()) r.push_back(PanelRow::Type);
+  if (Pointer::possible() && sess_.kind == SessionKind::App && sessionApp_ && sessionApp_->pointer() != AppModule::PointerUse::None) r.push_back(PanelRow::Mouse);
   if (panelAudio_.supported) r.push_back(PanelRow::Volume);
   if (sess_.kind != SessionKind::WebGame) r.push_back(PanelRow::Switch);
   r.push_back(PanelRow::Quit);
@@ -1971,13 +2084,12 @@ void App::panelAction() {
   switch (rows[std::min<size_t>(panelSel_, rows.size() - 1)]) {
     case PanelRow::Resume: closePanel(); break;
     case PanelRow::Type:
-      // The keyboard takes the menu's place on the overlay; the text follows once that has gone.
-      closePanel(false);
-      osk_.show("Type into " + sess_.name, "", 256, [this](const std::string& t) {
-        typeText_ = t;
-        typeAt_ = nowSeconds() + 0.7;
-      });
-      SDL_StartTextInput();
+      closePanel(false);  // the keyboard takes its place on the overlay
+      startTyping();
+      break;
+    case PanelRow::Mouse:
+      setPointer(!pointer_.isOpen());
+      closePanel();
       break;
     case PanelRow::Volume:
       panelAudio_.muted = !panelAudio_.muted;
@@ -1992,7 +2104,7 @@ void App::panelAction() {
       if (!native) {
         web_->close();
         closePanel();
-      } else if (!quitArmed_) {
+      } else if (!quitArmed_ && sess_.kind != SessionKind::App) {  // a game may have something to lose
         quitArmed_ = true;
         input_.tick(0.3f, 40);
       } else {
@@ -2054,6 +2166,22 @@ void App::pollPower(double now) {
         gameToasts_.push_back({"warning", title, "Use a " + powerAdvice_ + " power supply", t, t + 8});
         notes_.push_back({note, theme::warn, t});
       });
+}
+
+void App::setPointer(bool on) {
+  if (!on) return pointer_.close();
+  if (!sessionApp_ || opt_.demo) return;
+  pointerWaits_ = true;
+  if (!pointer_.open(sessionApp_->pointerBack())) logf("no mouse from the controller here; %s needs a real one", sess_.name.c_str());
+}
+
+void App::startTyping() {
+  if (!sessionApp_ || sessionApp_->typeSteps().empty()) return;
+  osk_.show("Type into " + sess_.name, "", 256, [this](const std::string& t) {
+    typeText_ = t;
+    typeAt_ = nowSeconds() + 0.7;  // once the keyboard is off the screen
+  });
+  SDL_StartTextInput();
 }
 
 void App::typeIntoSession(double now) {

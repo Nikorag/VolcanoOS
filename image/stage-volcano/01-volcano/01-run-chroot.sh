@@ -5,11 +5,8 @@
 BUILD_DEPS="build-essential cmake pkg-config libsdl2-dev libsdl2-ttf-dev libsdl2-image-dev libcurl4-openssl-dev libarchive-dev"
 
 apt-get install -y --no-install-recommends ${BUILD_DEPS}
-cmake -S /usr/src/volcano -B /tmp/volcano-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/opt/volcano
-cmake --build /tmp/volcano-build -j"$(nproc)"
-cmake --install /tmp/volcano-build
-/usr/src/volcano-egl/build.sh /opt/volcano/lib/games
-rm -rf /tmp/volcano-build /usr/src/volcano /usr/src/volcano-egl
+/usr/src/volcano/packaging/console/build.sh /opt/volcano
+rm -rf /usr/src/volcano
 
 # Drop the toolchain, but never the runtime libs the launcher links against.
 apt-mark manual libsdl2-2.0-0 libsdl2-ttf-2.0-0 libsdl2-image-2.0-0 libcurl4t64 libarchive13t64

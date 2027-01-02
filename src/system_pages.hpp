@@ -11,6 +11,7 @@
 #include "input.hpp"
 #include "netctl.hpp"
 #include "sysctl.hpp"
+#include "updater.hpp"
 #include "util.hpp"
 #include "widgets.hpp"
 
@@ -42,6 +43,8 @@ class SystemPages {
     std::function<void(const std::string& slug)> uninstall;  // confirmed already
     std::function<void()> resetConsole;                      // confirmed already
     std::function<void()> quit;                              // leave Volcano OS
+    Updater* updater = nullptr;
+    std::function<void()> restartUpdated;                    // start again as the version that was downloaded
   };
 
   SystemPages(Gfx& g, NetCtl& net, SysCtl& sys, Pool& pool, MainQueue& main, Hooks hooks)
@@ -104,6 +107,9 @@ class SystemPages {
   void refreshStatus();
   bool handleAbout(Action a);
   void drawAbout(double now, PadStyle st);
+  bool canUpdate() const { return h_.updater && h_.updater->supported(); }
+  void updateButton();
+  void drawUpdateButton(float x, float y, float w, float h, double now);
 
   void drawRail();
   void drawBusy(float x, float y, float w, const std::string& text, double now);
@@ -156,6 +162,7 @@ class SystemPages {
 
   // About state
   SysStats stats_;
+  static constexpr int kUpdate = -1;  // the software update button, above the row of power buttons
   int aSel_ = 0;
   double lastStatus_ = 0;
 };

@@ -1,6 +1,6 @@
 // Zonto Hub screens beyond the library: a game's own page (overview, achievements, leaderboards,
-// release notes, servers), the store, the inbox (invites, friend requests, notifications) and the
-// download queue. Data comes from hub_data.hpp; the launcher supplies the actions.
+// release notes, servers), the store, the apps page, the inbox (invites, friend requests, notifications)
+// and the download queue. Data comes from hub_data.hpp; the launcher supplies the actions.
 #pragma once
 
 #include <functional>
@@ -26,9 +26,19 @@ struct Notification {
   double at = 0;  // nowSeconds()
 };
 
+// One app on the Apps page (see apps.hpp).
+struct AppCard {
+  std::string slug, name, tagline, blurb, artUrl, credit;
+  std::string version;      // what is installed ("version 1.2"), when it has versions
+  std::string unsupported;  // why it can't run here
+  uint64_t approxBytes = 0;  // 0 = nothing to download
+  Color accent;
+  bool builtIn = false, installed = false, update = false;
+};
+
 class HubPages {
  public:
-  enum class View { Game, Store, Product, Inbox, Downloads };
+  enum class View { Game, Store, Product, Apps, Inbox, Downloads };
 
   struct Hooks {
     std::function<void(const std::string&, Color)> toast;
@@ -48,6 +58,8 @@ class HubPages {
     std::function<const std::vector<Notification>&()> notifications;
     std::function<std::vector<const GameEntry*>()> updates;  // installed games with a newer build
     std::function<void(const std::string& slug)> update;  // fetch the newer version
+    std::function<std::vector<AppCard>()> apps;
+    std::function<void(const std::string& slug)> appMenu;  // everything else there is to do with an app
   };
 
   HubPages(Gfx& g, Api& api, Art& art, Installer& inst, Pool& pool, MainQueue& main, Hooks h)
@@ -55,6 +67,7 @@ class HubPages {
 
   void openGame(const std::string& slug);
   void openStore();
+  void openApps(const std::string& slug = {});  // with the cursor on `slug`
   void openInbox();
   void openDownloads();
   View view() const { return stack_.empty() ? View::Store : stack_.back(); }
@@ -101,6 +114,10 @@ class HubPages {
   void drawProduct(double now);
   void drawBuy(double now);
   std::string productUrl(const std::string& slug) const { return api_.base() + "/store" + (slug.empty() ? "" : "/" + urlEncode(slug)); }
+
+  // ---- apps ----
+  bool handleApps(Action a);
+  void drawApps(double now);
 
   // ---- inbox, downloads ----
   struct InRow { enum Kind { Header, Invite, Request, Note } kind; int idx; };
@@ -165,6 +182,10 @@ class HubPages {
   hub::Product prod_;
   bool pageBusy_ = false, buying_ = false, claiming_ = false;
   double buyPoll_ = 0;
+
+  // Apps
+  int appSel_ = 0;
+  int appBtn_ = -1;  // -1 = the list, 0 = main button, 1 = options
 
   // Inbox / downloads
   std::vector<hub::Invite> invites_;

@@ -1,0 +1,2 @@
+# The launcher (user "volcano", group input) works a mouse with the controller in apps that need one: src/pointer.cpp.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"

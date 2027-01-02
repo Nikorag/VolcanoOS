@@ -8,10 +8,11 @@ What's in it:
 
 - **No passwords**: it boots straight into the launcher with no login prompt, and the `volcano` account has no password.
 - **Boot**: `volcano.service` runs [cage](https://github.com/cage-kiosk/cage) (a single-app Wayland compositor) on tty1 with the launcher inside. No login prompt, no desktop. If the launcher exits or crashes it restarts.
-- **Screen**: 1080p at up to 60 Hz, including on a 4K TV, where games would otherwise be slow and often limited to 30 Hz (`files/volcano-screen`). Films play at 1080p too.
+- **Screen**: 1080p at up to 60 Hz, including on a 4K TV, where games would otherwise be slow and often limited to 30 Hz (`packaging/console/screen`). Films play at 1080p too.
 - **Controllers**: USB and Bluetooth pads work through SDL. The launcher's **Bluetooth** page pairs them (`bluetoothctl`); `uhid` is loaded and ERTM is disabled so Xbox pads behave.
 - **Networking**: NetworkManager. The launcher's **Wi-Fi** page scans, joins (password via the on-screen keyboard), joins hidden networks and forgets networks. Ethernet works with no setup. On first boot with no network the Wi-Fi page opens by itself.
 - **Web games and sign-in**: Chromium (Wayland), launched by the launcher. XWayland is installed for X11-only native games.
+- **Updates without flashing**: the launcher updates itself from Settings > System. `/usr/libexec/volcano/session` starts the newest version that works: the one on the card in `/opt/volcano`, or a downloaded one in `~/.local/share/zonto/volcanoos/system`. Only changes to what is in this folder need a new card. See [Releasing an update](../README.md#releasing-an-update).
 - **SD-card friendly**: logs limited to 64 MB, no swap file, Wi-Fi power saving off.
 
 ## Build
@@ -60,12 +61,14 @@ grows to fill the card on first boot.
 - **Native games must exist for `linux/aarch64`.** Web games work everywhere.
 - **Bluetooth keyboards/mice that need a PIN** can't be paired from the launcher (controllers use "just works" pairing and are fine). Pair those from a console with `bluetoothctl` (Ctrl+Alt+F2 on a USB keyboard, log in as `volcano`, no password).
 - Enterprise (802.1X) Wi-Fi isn't supported.
-- **Lightly tested on hardware.** On a Raspberry Pi 5 it boots, draws, joins Wi-Fi, signs in and runs web games. Not confirmed there yet: controllers over Bluetooth with the lasting-pairing setting, Godot games with the libEGL in `files/egl`, HDMI sound, and chiaki-ng's video.
+- **Lightly tested on hardware.** On a Raspberry Pi 5 it boots, draws, joins Wi-Fi, signs in and runs web games. Not confirmed there yet: controllers over Bluetooth with the lasting-pairing setting, Godot games with the libEGL in `packaging/console/egl`, HDMI sound, and chiaki-ng's video.
 
 ## Debugging
 
     journalctl -u volcano -b        # launcher + cage output (on a USB keyboard: Ctrl+Alt+F2, log in)
     journalctl -b -1 -e             # the end of the previous run, e.g. after the console died
+    cat /etc/volcano-image          # this card's image level
+    journalctl -u volcano -b | grep "Starting Volcano OS"   # which version runs, and from where
     journalctl -u volcano-health    # voltage, temperature and throttling, every half minute
     nmcli device wifi list
     bluetoothctl devices

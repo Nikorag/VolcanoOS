@@ -16,8 +16,14 @@
 - **Console manners:** screensaver, interface sounds, vibration, pinned games, offline mode, volume in the in-game menu.
 - **Controller first**: stick + d-pad repeat, haptic ticks, keyboard fallback. `Start+Select` (or Guide) = Home: leaves a web game, or offers to quit a native one.
 
+- **Updates itself:** the console looks for new releases of Volcano OS twice a day and installs them from Settings > System, without flashing the card. See [Releasing an update](#releasing-an-update).
 - **Apps:** a small framework (`src/apps.hpp`) lets self-contained apps sit beside games on Home (the **Apps** tab). The first is a native **Jellyfin** client: Quick Connect or password sign-in, Continue watching / Next up / libraries / search, show and season pages, resume and watched sync, played through `mpv`. See [docs/APPS.md](docs/APPS.md).
-- **Apps you can add:** **chiaki-ng** (PlayStation Remote Play) and **Orbit** (live TV and media servers) install from the Apps tab, straight from their own projects' releases, checksum verified. Neither is bundled.
+- **Apps you can add**, from **Apps** in the menu (Start). Only the ones you add are on Home:
+  - **chiaki-ng** (PlayStation Remote Play) and **Orbit** (live TV and media servers), straight from their own projects' releases, checksum verified. Neither is bundled.
+  - **Genki Arcade**: another console's picture through a ShadowCast, with the camera and microphone already allowed.
+  - **RomM**: your own game collection. Enter the server's address once, and your account if you want to be signed in each time.
+  - **Netflix**, **Prime Video** and **Disney+**: their websites, with the controller as a mouse.
+- **Leaving an app:** hold Start + Select, then choose *Quit*. It works the same in every app.
 - **Low power warning (Raspberry Pi):** a badge and a pop-up, over a running game too, when the voltage drops too low or the supply offers less than 3 A (the Pi 5 reports this). Settings > System shows the details.
 - **In-game overlay:** Home (Guide, or hold Start+Select) opens a Volcano OS menu over a running game, and games can send toasts / achievement pop-ups through a loopback bridge. See [docs/GAME-BRIDGE.md](docs/GAME-BRIDGE.md).
 
@@ -43,6 +49,21 @@ Fonts: Figtree (OFL) in `assets/fonts`.
 ## Console image (Raspberry Pi)
 `./image/build.sh` builds an SD-card image: stripped Raspberry Pi OS Lite that boots straight into Volcano OS, with controller support, networking, and native **Wi-Fi** and **Bluetooth** pages in the launcher (Start -> Network / Bluetooth). See [image/README.md](image/README.md).
 
+## Releasing an update
+Consoles get the launcher, its pictures and its start script from this repository's GitHub releases. To publish one:
+
+1. Raise the version in `CMakeLists.txt` and commit.
+2. `git tag v0.3.0 && git push origin v0.3.0`. The *Release Volcano OS* workflow builds it for the Pi and publishes it.
+
+The first lines of the release's description are shown on the console, so a plain sentence there helps.
+
+**When the card does need flashing.** An update can't change the system underneath: packages, drivers, boot and everything else in `image/stage-volcano`. That part has a number, the image level (`image/stage-volcano/01-volcano/files/volcano-image`).
+
+- Changed something in `image/stage-volcano`? Raise that number. The workflow refuses a release that forgets to.
+- Does the launcher now *depend* on that change? Put the same number in `packaging/console/needs-image`. Older cards then say that this version needs flashing, and stay on the newest one that works for them.
+
+**If an update is broken.** It is checked (SHA-256, and that it starts) before it is used. If it then crashes three times in a row, the console goes back to the version before it and doesn't offer that one again. The version on the card itself is never touched, and Settings > System can go back to it.
+
 ## Steam Deck (AppImage)
 A portable build for the Steam Deck (and any x86_64 Linux desktop):
 
@@ -59,6 +80,6 @@ It is built on Debian bookworm so it runs against any newer glibc, including Ste
 
 ## Status
 - **macOS:** developed here; every flow above was run end to end against a local Zonto-Hub.
-- **Linux (arm64: Debian 13, what the Pi image uses, and Debian 12):** builds and passes the unit tests. On Debian 13 both installable apps were installed from their real servers and used with a virtual controller under the console's own compositor, with software graphics. chiaki-ng has not been connected to a PlayStation yet.
+- **Linux (arm64: Debian 13, what the Pi image uses, and Debian 12):** builds and passes the unit tests. On Debian 13 the installable apps were installed from their real servers and used with a virtual controller under the console's own compositor, with software graphics. Self-updating, and going back from an update that crashes, were run there against a stand-in for GitHub. RomM was checked against real 5.4.1 and 5.5.2 servers. Not tried yet: chiaki-ng with a PlayStation, Genki Arcade with a ShadowCast, and the streaming services with an account.
 - **Raspberry Pi image:** see [image/README.md](image/README.md) for exactly what has been checked. It has not been booted on a Pi yet, and no physical controller has been tried with this version (the tests use a virtual one).
 - **Windows:** code paths are written but untested.

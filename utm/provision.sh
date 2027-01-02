@@ -32,17 +32,23 @@ polkit_rule() {
 
 build() {
   apt-get install -y --no-install-recommends $BUILD_DEPS
-  rm -rf /tmp/volcano-build
-  cmake -S "$REPO" -B /tmp/volcano-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/volcano
-  cmake --build /tmp/volcano-build -j"$(nproc)"
-  cmake --install /tmp/volcano-build
-  "$STAGE/01-volcano/files/egl/build.sh" /opt/volcano/lib/games
+  "$REPO/packaging/console/build.sh" /opt/volcano
+}
+
+# Starts the right version of the software, and lets the launcher act as a mouse.
+session_files() {
+  install -d /usr/libexec/volcano
+  install -m 755 "$STAGE/01-volcano/files/volcano-session" /usr/libexec/volcano/session
+  install -m 644 "$STAGE/01-volcano/files/volcano-image" /etc/volcano-image
+  install -m 644 "$STAGE/01-volcano/files/70-volcano-uinput.rules" /etc/udev/rules.d/70-volcano-uinput.rules
 }
 
 if [ "${1:-}" = "--update" ]; then
   build
   install -m 644 "$STAGE/01-volcano/files/volcano.service" /etc/systemd/system/volcano.service
-  install -m 755 "$STAGE/01-volcano/files/volcano-session" /usr/libexec/volcano/session
+  session_files
+  udevadm control --reload && udevadm trigger /dev/uinput || true
+  apt-get install -y --no-install-recommends dmz-cursor-theme
   vm_dropin
   polkit_rule
   systemctl daemon-reload
@@ -63,8 +69,7 @@ usermod -aG bluetooth,video,render,input,audio,netdev "$USER_NAME" 2>/dev/null |
 
 F="$STAGE/01-volcano/files"
 install -m 644 "$F/volcano.service" /etc/systemd/system/volcano.service
-install -d /usr/libexec/volcano
-install -m 755 "$F/volcano-session" /usr/libexec/volcano/session
+session_files
 install -m 755 "$F/xdg-open" /usr/local/bin/xdg-open
 install -d /etc/chromium.d
 install -m 644 "$F/chromium-volcano" /etc/chromium.d/volcano

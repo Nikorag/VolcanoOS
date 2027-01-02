@@ -1,6 +1,6 @@
 // Apps made by other projects that the player can install: chiaki-ng (PlayStation Remote Play) and Orbit
-// (live TV and media servers). Volcano OS ships neither. Each has a guide page here, shown the first time
-// and from the app's menu; after that, opening the app goes straight into it.
+// (live TV and media servers) here, websites in web_apps.hpp. Volcano OS ships none of them. Each has a guide
+// page, shown the first time and from the app's menu; after that, opening the app goes straight into it.
 #pragma once
 
 #include <string>
@@ -33,7 +33,12 @@ class ExternalApp : public AppModule {
     std::function<void()> act;
   };
   virtual std::vector<Step> steps() const = 0;
-  virtual std::vector<std::pair<Action, std::string>> controls() const = 0;
+  struct Control {
+    Action button;
+    std::string does;
+    std::string name = {};  // a stick or the d-pad, which have no Action: this, instead of the button
+  };
+  virtual std::vector<Control> controls() const = 0;
   virtual std::vector<Button> extras() { return {}; }
   virtual bool start(std::string& err) = 0;  // run it; an empty err on failure = already reported
   virtual void ended() {}
@@ -56,6 +61,22 @@ class ExternalApp : public AppModule {
   bool retried_ = false;
 };
 
+// One that runs in the Chromium browser, in a window without an address bar and with a profile of its own.
+class BrowserApp : public ExternalApp {
+ public:
+  using ExternalApp::ExternalApp;
+  void forget() override;
+
+ protected:
+  // Fills in everything to open `url`. False if there is no browser here (err says so).
+  bool prepare(const std::string& url, AppLaunch& l, std::string& err);
+  bool recover(int exitCode, std::string& say) override;
+  fs::path profile(const fs::path& browser) const;
+
+ private:
+  bool noGpu_ = false;
+};
+
 class ChiakiApp : public ExternalApp {
  public:
   explicit ChiakiApp(AppContext& c);
@@ -66,7 +87,7 @@ class ChiakiApp : public ExternalApp {
 
  protected:
   std::vector<Step> steps() const override;
-  std::vector<std::pair<Action, std::string>> controls() const override;
+  std::vector<Control> controls() const override;
   std::vector<Button> extras() override;
   bool start(std::string& err) override;
   bool recover(int exitCode, std::string& say) override;
@@ -77,7 +98,7 @@ class ChiakiApp : public ExternalApp {
   void setOpengl(bool on);
 };
 
-class OrbitApp : public ExternalApp {
+class OrbitApp : public BrowserApp {
  public:
   explicit OrbitApp(AppContext& c);
   Info info() const override;
@@ -86,14 +107,12 @@ class OrbitApp : public ExternalApp {
 
  protected:
   std::vector<Step> steps() const override;
-  std::vector<std::pair<Action, std::string>> controls() const override;
+  std::vector<Control> controls() const override;
   bool start(std::string& err) override;
   void ended() override;
-  bool recover(int exitCode, std::string& say) override;
 
  private:
   WebHost host_;
-  bool noGpu_ = false;
 };
 
 }  // namespace vos

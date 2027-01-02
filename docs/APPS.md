@@ -1,6 +1,6 @@
 # Apps
 
-Apps are self-contained programs that live next to games on Home (the **Apps** tab, and at the end of **All**). They draw their own screens with the same toolkit as the rest of the launcher, keep their own account, and can hand the screen to an external player.
+Apps are self-contained programs that live next to games on Home (the **Apps** tab, and at the end of **All**). The ones that aren't installed are only on the **Apps** page, which is in the menu (Start). They draw their own screens with the same toolkit as the rest of the launcher, keep their own account, and can hand the screen to an external player.
 
 ## The framework (`src/apps.hpp`)
 
@@ -14,6 +14,7 @@ An app derives from `AppModule` and is registered in `App::initApps()` (`src/app
 | `draw(now, dt, style)` | one frame |
 | `tick(now)` | once per frame while the app is on screen |
 | `status()` | the "Account" line on Home's info card |
+| `pointer()` | the app needs a mouse: the controller becomes one (below) |
 | `loadDemo()` / `demoScreen(name)` | fixtures for `--demo` and screenshots |
 | `sessionAction / sessionTick / sessionEnded / sessionStatus` | while a player process runs (below) |
 
@@ -26,7 +27,14 @@ The `AppContext` it receives gives it the `Gfx`, `Art` (cached remote images), t
 - The launcher keeps reading the controller and relays presses to `sessionAction`, so an app can drive its player (the player does not need gamepad support).
 - `sessionTick` runs every frame; `sessionEnded(exitCode)` when the process exits.
 - **Home** (Guide, or Start + Select) opens the Volcano OS menu over the player where an overlay window exists; elsewhere it stops playback and returns to the launcher.
+- **Quit** in that menu ends any app with one press and returns to the launcher.
 - Apps are not games: no Zonto presence, no playtime, no game invites.
+
+### The controller as a mouse (`src/pointer.*`)
+
+For websites made for a mouse. On the console it is a real input device (`/dev/uinput`), so a USB mouse works beside it. `PointerUse::On` starts with it, `Offered` puts *Mouse* in the in-app menu, and `ctx.pointer(on)` switches it while the app runs.
+
+Left stick moves, right stick scrolls, A clicks, B goes back (or Esc), Y is the space bar, the d-pad is the arrow keys and X opens the on-screen keyboard. The app doesn't see the controller itself meanwhile, so no press counts twice.
 
 Apps appear on Home as `GameEntry`s with slug `app:<id>`; `App::primaryFor` turns that into an **Open** button.
 
@@ -60,7 +68,7 @@ VOS_MPV=tools/fake-mpv.py FAKE_MPV_LOG=/tmp/mpv.log \
 
 ## Apps the player installs (`src/ext_apps.*`)
 
-Volcano OS does not include these. Each sits in the **Apps** tab as *Not installed* until the player chooses **Install**, and is then downloaded from its own project's official release.
+Volcano OS does not include these. Each is on the **Apps** page until the player chooses **Install**, and is then downloaded from its own project's official release. After that it is on Home too.
 
 | | chiaki-ng (PlayStation Remote Play) | Orbit (live TV and media servers) |
 | --- | --- | --- |
@@ -78,7 +86,7 @@ Volcano OS does not include these. Each sits in the **Apps** tab as *Not install
 
 The guide page opens the first time, and later from the app's menu (*How it works*).
 
-- **To quit:** hold **Start + Select** for a second, then choose *Stop playing* twice. On chiaki-ng's own main screen, Back offers to quit as well. The Guide button is the PlayStation button here, so it doesn't open the Volcano OS menu.
+- **To quit:** hold **Start + Select** for a second, then choose *Quit chiaki-ng*. On chiaki-ng's own main screen, Back offers to quit as well. The Guide button is the PlayStation button here, so it doesn't open the Volcano OS menu.
 - **To type:** move to a text box, open the same menu and choose *Type text*. (chiaki-ng has no on-screen keyboard. The text is sent with `wtype`, which the console image includes.)
 - Holding Start + Select also reaches the PlayStation as Options + Create, because chiaki-ng reads the controller itself. While the menu or keyboard is open the controller is Volcano's alone.
 - If it stops straight away, its guide page offers the other graphics mode (Vulkan or OpenGL).
@@ -91,6 +99,20 @@ Orbit's browser build can't play everything its Android app can: MPEG-2 video an
 
 `src/webhost.*` serves the site on `localhost:47831` (this device only) and adds a small script that turns controller presses into the keys Orbit expects. The port is fixed because the browser files Orbit's settings under it. The browser's cross-site check is switched off for Orbit's own profile, because playlists and media servers rarely allow web pages to read them; the page can't load code from anywhere else.
 
+### Websites: Genki Arcade, Netflix, Prime Video, Disney+ (`src/web_apps.*`)
+
+Each opens in its own Chromium profile, in a window without an address bar, with the controller as a mouse. They are entries in `SiteApp::sites()`, so another site is a few lines there and a picture in `assets/apps`.
+
+- **Genki Arcade** has the camera and microphone allowed beforehand, for `arcade.genkithings.com` only, through the profile's own settings file. B is Esc there, which leaves full screen.
+- **The streaming services** need Widevine, Google's copy protection, which may not be shipped with Volcano OS. It is downloaded from Raspberry Pi's package archive when one of them is installed (7.5 MB), checked, and kept per app. On another computer they need Google Chrome. Services send browsers a lower quality than TV boxes.
+
+### RomM (`src/romm_app.*`)
+
+- **Server details:** the address is checked with RomM's `/api/heartbeat`, trying `https` and then `http`, and the account with `/api/users/me`. They are in `app-data/romm/server.json`, readable only by the console's user. The password is kept as it was typed, because RomM needs it again each time.
+- **Signing in:** with an account saved, a small browser extension signs in once per visit. Without one, or if that fails, RomM's own sign-in page opens: the controller is a mouse there, X opens the keyboard, and it turns back into a normal controller once you are in. The extension notices which page is showing and tells the launcher. It only runs on that server's address.
+- **Where it starts:** RomM 4.2 to 5.4 open in their controller mode (`/console`), later ones on the normal page, which works with a controller.
+- **On plain `http`** browsers keep controllers from web pages, so that one address is treated as if it were secure.
+
 ### Adding another
 
-Derive from `ExternalApp`, fill in `pkg_` (where it comes from, its size, a credit line) and `start()`, and register it in `App::initApps()`. `packages::githubRelease` and `packages::containerLayer` cover the two kinds of source. `VOS_GITHUB_API` and `VOS_GHCR` point them at a test server.
+Derive from `ExternalApp` (or `BrowserApp` for something that runs in the browser), fill in `pkg_` (where it comes from, its size, a credit line) and `start()`, and register it in `App::initApps()`. `packages::githubRelease` and `packages::containerLayer` cover the two kinds of source. `packages::piPackage` gets a file out of a package in Raspberry Pi's archive, and `InstallSource::Local` is for apps with nothing to download. `VOS_GITHUB_API`, `VOS_GHCR` and `VOS_PI_ARCHIVE` point them at a test server.

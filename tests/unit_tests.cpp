@@ -20,7 +20,11 @@
 #include "runner.hpp"
 #include "cmd.hpp"
 #include "ini.hpp"
+#include "json.hpp"
 #include "packages.hpp"
+#include "pointer.hpp"
+#include "updater.hpp"
+#include "web_util.hpp"
 #include "sfx.hpp"
 #include "webhost.hpp"
 #include "sha256.hpp"
@@ -279,6 +283,102 @@ static void installableApps(const fs::path& tmp) {
   EQ(std::string(WebHost::contentType("a/b.js")), "text/javascript; charset=utf-8");
 }
 
+static void webApps() {
+  using namespace web;
+  using nlohmann::json;
+  const json p = json::parse(preferences("", "https://arcade.genkithings.com"));
+  const json& ex = p["profile"]["content_settings"]["exceptions"];
+  CHECK(ex["media_stream_camera"].size() == 1 && ex["media_stream_mic"].size() == 1);
+  CHECK(ex["media_stream_camera"].begin().key().rfind("https://arcade.genkithings.com:443", 0) == 0);
+  // Nothing of the browser's own is lost, a broken file is replaced, and no site gets the camera unless it is asked for.
+  const json kept = json::parse(preferences(R"({"a":{"b":1},"profile":{"name":"x"}})", ""));
+  CHECK(kept["a"]["b"] == 1 && kept["profile"]["name"] == "x");
+  CHECK(preferences("", "").find("media_stream") == std::string::npos); CHECK(preferences("", "").find("zoom") == std::string::npos);
+  CHECK(std::abs(json::parse(preferences("", "", 1.2))["partition"]["default_zoom_level"]["x"].get<double>() - 1) < 1e-9);
+  CHECK(json::parse(preferences("{broken", "")).is_object()); CHECK(json::parse(preferences("[1]", "")).is_object());
+
+  EQ(serverOrigin("HTTP://192.168.1.20:8080/login"), "http://192.168.1.20:8080"); EQ(serverOrigin(" romm.local "), "romm.local");
+  EQ(serverOrigin("https://games.example.com/?a=b"), "https://games.example.com");
+  for (const char* bad : {"", "   ", "http://", "two words", "http://a b", "javascript:alert(1)", "file:///etc/passwd", "http://x\"y"}) EQ(serverOrigin(bad), "");
+  EQ(rommVersion(R"({"SYSTEM":{"VERSION":"5.5.2"}})"), "5.5.2"); EQ(rommVersion("<html>"), ""); EQ(rommVersion("[]"), ""); EQ(rommVersion(R"({"SYSTEM":{"VERSION":7}})"), "");
+  EQ(rommStart("4.1.0"), "/"); EQ(rommStart("4.2.0"), "/console"); EQ(rommStart("5.4.1"), "/console"); EQ(rommStart("5.5.2"), "/");
+  EQ(basicAuth("Aladdin", "open sesame"), "QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+  const json m = json::parse(rommManifest("http://192.168.1.20:8080"));
+  CHECK(m["manifest_version"] == 3); EQ(m["content_scripts"][0]["matches"].size(), 1);
+  // A name or address can't break out of the script it is put into.
+  EQ(m["content_scripts"][0]["matches"][0].get<std::string>(), "http://192.168.1.20:8080/*");
+  const std::string js = rommPageScript("http://x", "/", basicAuth("a\"</script>", "b"), {4321, "secret"});
+  CHECK(js.find("</script>") == std::string::npos); CHECK(js.find(R"(/^\/(login|)") != std::string::npos);
+  CHECK(js.find("http://127.0.0.1:4321/v1/status") != std::string::npos);
+
+  EQ(Pointer::curve(0), 0.f); EQ(Pointer::curve(1), 1.f); CHECK(Pointer::curve(0.5f) > 0 && Pointer::curve(0.5f) < 0.5f); CHECK(Pointer::curve(0.05f) == 0.f);
+  Input::PadInfo a, b;
+  a.lx = 0.2f; a.buttons = 1; b.lx = -0.9f; b.buttons = 4;
+  const Input::PadInfo both = Pointer::merge({a, b});
+  EQ(both.lx, -0.9f); EQ(both.buttons, 5u); EQ(Pointer::merge({}).buttons, 0u);
+
+  const std::string sum(64, 'c'), idx = "Package: libwidevinecdm0\nVersion: 1:4.10\nFilename: pool/w_1.deb\nSize: 10\nSHA256: " + std::string(64, 'b') +
+      "\n\nPackage: widevine\nVersion: 1:4.11-2\nFilename: pool/w_2.deb\nSize: 20\nSHA256: " + sum + "\n";
+  auto r = packages::parsePackageIndex(idx, "widevine", "https://e");
+  CHECK(r.ok); EQ(r.value.url, "https://e/pool/w_2.deb"); EQ(r.value.info.sha256, sum); EQ(r.value.info.sizeBytes, 20);
+  CHECK(!packages::parsePackageIndex(idx, "wide", "https://e").ok); CHECK(!packages::parsePackageIndex("", "widevine", "https://e").ok);
+}
+
+// Which release a console offers, and what the card's start script does with it.
+static void systemUpdates(const fs::path& tmp) {
+  using U = Updater;
+  int level = 0;
+  CHECK(U::parseAsset("volcano-os-0.3.0-aarch64-image12.tar.gz", "0.3.0", "aarch64", level)); EQ(level, 12);
+  for (const char* bad : {"volcano-os-0.3.0-x86_64-image1.tar.gz", "volcano-os-0.3.1-aarch64-image1.tar.gz", "volcano-os-0.3.0-aarch64-image.tar.gz", "volcano-os-0.3.0-aarch64-image0.tar.gz",
+                          "volcano-os-0.3.0-aarch64-image1x.tar.gz", "volcano-os-0.3.0-aarch64-image1.tar.gz.sig", "volcano-os-0.3.0-aarch64-image99999999999.tar.gz", ""})
+    if (U::parseAsset(bad, "0.3.0", "aarch64", level)) { ++failures; std::printf("FAIL took %s for an update\n", bad); }
+  auto rel = [](const std::string& v, int image, const std::string& more = "", const std::string& sum = std::string(64, 'a')) {
+    return R"({"tag_name":"v)" + v + R"(","body":"Notes",)" + more + R"("assets":[{"name":"card.img.xz","size":9},{"name":"volcano-os-)" + v + "-aarch64-image" + std::to_string(image) +
+           R"(.tar.gz","size":5,"digest":"sha256:)" + sum + R"(","browser_download_url":"https://e/)" + v + R"("}]})";
+  };
+  auto pick = [&](const std::string& list, int lvl = 1, const std::set<std::string>& failed = {}) { return U::choose("[" + list + "]", "0.2.0", lvl, "aarch64", failed); };
+  U::Choice c = pick(rel("0.3.0", 1) + "," + rel("0.10.0", 1) + "," + rel("0.9.0", 1));
+  EQ(c.available.version, "0.10.0"); EQ(c.available.url, "https://e/0.10.0"); EQ(c.available.size, 5); CHECK(!c.needsImage);
+  CHECK(!pick(rel("0.2.0", 1)).available); CHECK(!pick(rel("0.1.9", 1)).available);  // never the same or older
+  c = pick(rel("0.4.0", 2) + "," + rel("0.3.0", 1)); EQ(c.available.version, "0.3.0"); EQ(c.needsImage.version, "0.4.0");
+  c = pick(rel("0.4.0", 2)); CHECK(!c.available); EQ(c.needsImage.version, "0.4.0"); EQ(pick(rel("0.4.0", 2), 2).available.version, "0.4.0");
+  CHECK(!pick(rel("0.4.0", 1) + "," + rel("0.3.0", 2)).needsImage);  // the newer one doesn't need flashing
+  EQ(pick(rel("0.4.0", 1) + "," + rel("0.3.0", 1), 1, {"0.4.0"}).available.version, "0.3.0");
+  CHECK(!pick(rel("0.3.0", 1, R"("draft":true,)")).available); CHECK(!pick(rel("0.3.0", 1, R"("prerelease":true,)")).available);
+  CHECK(!pick(rel("0.3.0", 1, "", "abc")).available); CHECK(!pick(rel("0.3.0-rc1", 1)).available); CHECK(!pick(rel("../../x", 1)).available);
+  for (const char* junk : {"", "{}", "<html>", "[7,null,{}]", R"([{"tag_name":7,"assets":{}}])"}) CHECK(!U::choose(junk, "0.2.0", 1, "aarch64", {}).available);
+
+#ifndef _WIN32
+  const fs::path card = tmp / "card", data = tmp / "sysdata", sys = data / "system";
+  auto put = [](const fs::path& p, const std::string& s, bool exe = false) {
+    fs::create_directories(p.parent_path()); std::ofstream(p, std::ios::binary) << s;
+    if (exe) fs::permissions(p, fs::perms::owner_all);
+  };
+  auto version = [&](const fs::path& root, const std::string& v) {
+    put(root / "VERSION", v + "\n"); put(root / "bin/ZontoVolcano", "#!/bin/sh\n", true); put(root / "libexec/session", "#!/bin/sh\necho \"ran $VOS_ROOT\"\n", true);
+  };
+  auto start = [&] {
+    const CmdResult r = runCmd({"env", "VOLCANO_BUILTIN=" + card.string(), "VOS_DATA_DIR=" + data.string(), (fs::path(VOS_TEST_DIR) / "../image/stage-volcano/01-volcano/files/volcano-session").string()}, 10);
+    const size_t at = r.out.find("ran ");
+    return at == std::string::npos ? "nothing: " + r.out : fs::path(trim(r.out.substr(at + 4))).filename().string();
+  };
+  auto is = [&](const char* f) { return trim(slurp(sys / f)); };
+  version(card, "0.2.0");
+  EQ(start(), "card");  // no updates yet
+  version(sys / "0.3.0", "0.3.0"); put(sys / "current", "0.3.0\n");
+  EQ(start(), "0.3.0"); EQ(is("attempts"), "1");
+  fs::remove(sys / "attempts"); put(sys / "good", "0.3.0\n");  // what markHealthy does
+  version(sys / "0.4.0", "0.4.0"); put(sys / "current", "0.4.0\n");
+  EQ(start(), "0.4.0"); EQ(start(), "0.4.0"); EQ(start(), "0.4.0");
+  EQ(start(), "0.3.0"); EQ(is("failed"), "0.4.0"); EQ(is("current"), "0.3.0");  // three tries, then the last good one
+  for (int i = 0; i < 7; ++i) EQ(start(), "0.3.0");  // that one is trusted for longer
+  EQ(start(), "card"); CHECK(!fs::exists(sys / "current")); EQ(is("failed"), "0.4.0");
+  put(sys / "current", "0.3.0\n"); fs::remove(sys / "0.3.0/bin/ZontoVolcano"); EQ(start(), "card");  // half gone
+  put(sys / "current", "../../etc\n"); EQ(start(), "card"); put(sys / "current", ""); EQ(start(), "card");
+  version(sys / "0.3.0", "0.3.0"); put(sys / "current", "0.3.0\n"); version(card, "0.10.0"); EQ(start(), "card");  // a newer card wins
+#endif
+}
+
 static void godotLaunch(const fs::path& tmp) {
   const fs::path d = tmp / "godot";
   fs::create_directories(d);
@@ -325,7 +425,7 @@ static void powerWarning(const fs::path& tmp) {
 int main() {
   const fs::path tmp = fs::temp_directory_path() / ("vos-tests-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(std::rand()));
   fs::create_directories(tmp);
-  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp);
+  hubData(); credentials(); prefsRoundTrip(); hashing(); qr(); sounds(); archives(tmp); installableApps(tmp); webApps(); systemUpdates(tmp); systemTools(tmp); godotLaunch(tmp); powerWarning(tmp);
   std::error_code ec;
   fs::remove_all(tmp, ec);
   std::printf("%d checks, %d failed\n", checks, failures);

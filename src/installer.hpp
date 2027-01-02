@@ -60,7 +60,12 @@ struct InstallJob {
 // Where a title's build comes from and how it is unpacked. The default is a Zonto game: the store
 // signs a URL for an archive. Apps (see apps.hpp) bring their own.
 struct InstallSource {
-  enum Format { Archive, AppImage };
+  enum Format {
+    Archive,
+    AppImage,
+    Deb,    // a Debian package: an archive holding another one
+    Local,  // nothing to fetch: installing only records that the player wants it (a website as an app)
+  };
   Format format = Archive;
   std::function<Result<BuildDownload>()> resolve;  // blocking; empty = ask the Zonto API
   std::string subdir;                              // keep only this folder of an archive, as the top level
@@ -96,6 +101,7 @@ class Installer {
  private:
   bool waitTurn(const std::shared_ptr<InstallJob>& job);
   void runJob(std::shared_ptr<InstallJob> job, BuildInfo expected, const InstallSource& source);
+  void runLocal(const std::shared_ptr<InstallJob>& job);
   void runDemo(std::shared_ptr<InstallJob> job, BuildInfo expected);
   // `target`: what is now on disk. Recorded on the main thread, which hands out pointers to it.
   void finish(const std::shared_ptr<InstallJob>& job, InstallJob::Phase p, const std::string& msg, const Installed* target = nullptr);

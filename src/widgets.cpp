@@ -317,6 +317,10 @@ void icon(Gfx& g, Icon ic, float cx, float cy, float size, Color c) {
         L(a.x, a.y, b.x, b.y); L(b.x, b.y, d.x, d.y);
       }
       break;
+    case Icon::Apps:
+      for (int i = 0; i < 3; ++i) g.rrectLine(cx + (i % 2 ? 1.5f : -9.5f) * u, cy + (i / 2 ? 1.5f : -9.5f) * u, 8 * u, 8 * u, 2 * u, t, c);
+      L(17.5f, 13.5f, 17.5f, 21.5f); L(13.5f, 17.5f, 21.5f, 17.5f);
+      break;
     case Icon::Chip:
       g.rrectLine(cx - 6.5f * u, cy - 6.5f * u, 13 * u, 13 * u, 2 * u, t, c);
       for (int i = -1; i <= 1; ++i) { L(12 + i * 4.f, 2, 12 + i * 4.f, 5.5f); L(12 + i * 4.f, 18.5f, 12 + i * 4.f, 22); L(2, 12 + i * 4.f, 5.5f, 12 + i * 4.f); L(18.5f, 12 + i * 4.f, 22, 12 + i * 4.f); }

@@ -36,7 +36,7 @@ void cornerTicks(Gfx& g, float x, float y, float w, float h, float len, float th
 
 // Line icons (drawn from primitives) used across Control center and Settings.
 enum class Icon { Trophy, Users, User, Refresh, Wifi, Bluetooth, Expand, SignOut, Power, Clock, Gamepad, Plus, Lock, Restart, Quit,
-                  Speaker, Display, Storage, Download, Bell, Bag, Trash, Search, Check, Star, Server, Chip, Bolt };
+                  Speaker, Display, Storage, Download, Bell, Bag, Trash, Search, Check, Star, Server, Chip, Bolt, Apps };
 void icon(Gfx& g, Icon i, float cx, float cy, float size, Color c);
 
 // Translucent warm-black card with a hairline border.

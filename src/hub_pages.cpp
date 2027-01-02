@@ -57,6 +57,7 @@ const char* HubPages::title() const {
     case View::Game: return "Game";
     case View::Store:
     case View::Product: return "Store";
+    case View::Apps: return "Apps";
     case View::Inbox: return "Inbox";
     default: return "Downloads";
   }
@@ -788,6 +789,132 @@ void HubPages::drawProduct(double now) {
   para(page_.pegi, label(18, theme::faint, false), 0, 0);
 }
 
+// ---- apps -----------------------------------------------------------------------------------------
+
+void HubPages::openApps(const std::string& slug) {
+  push(View::Apps);
+  appBtn_ = -1;
+  if (slug.empty()) return;
+  const std::vector<AppCard> apps = h_.apps();
+  for (size_t i = 0; i < apps.size(); ++i)
+    if (apps[i].slug == slug) appSel_ = static_cast<int>(i);
+}
+
+bool HubPages::handleApps(Action a) {
+  const std::vector<AppCard> apps = h_.apps();
+  const int n = static_cast<int>(apps.size());
+  if (!n) return false;
+  appSel_ = std::min(appSel_, n - 1);
+  const AppCard& app = apps[static_cast<size_t>(appSel_)];
+  const int buttons = app.builtIn ? 1 : 2;
+  appBtn_ = std::min(appBtn_, buttons - 1);
+  switch (a) {
+    case Action::Up:
+    case Action::Down:
+      if (appBtn_ < 0 && step(appSel_, a == Action::Down ? 1 : -1, n)) h_.tick();
+      break;
+    case Action::Right:
+      if (appBtn_ + 1 < buttons) { ++appBtn_; h_.tick(); }
+      break;
+    case Action::Left:
+      if (appBtn_ >= 0) { --appBtn_; h_.tick(); }
+      break;
+    case Action::Accept:
+      if (appBtn_ == 1) h_.appMenu(app.slug);
+      else h_.runPrimary(app.slug);
+      break;
+    case Action::X:
+      if (!app.builtIn) h_.appMenu(app.slug);
+      break;
+    default: break;
+  }
+  return false;
+}
+
+void HubPages::drawApps(double now) {
+  const float W = g_.W(), lw = 640, rowH = 100;
+  const std::vector<AppCard> apps = h_.apps();
+  const int n = static_cast<int>(apps.size());
+  if (!n) return;
+  const int sel = std::min(appSel_, n - 1);
+
+  // The list.
+  const int rows = static_cast<int>((kBottom + 20 - kTop) / rowH), first = std::max(0, std::min(sel - rows / 2, n - rows));
+  float y = kTop;
+  for (int i = first; i < n && i < first + rows; ++i, y += rowH) {
+    const AppCard& a = apps[static_cast<size_t>(i)];
+    const bool on = i == sel;
+    const float h = rowH - 10;
+    if (on) card(g_, kX, y, lw, h, 24, appBtn_ < 0);
+    artOrPlaceholder(a.artUrl, a.name, kX + 14, y + 13, 64, 64, 15, now, 128);
+    std::string st = a.tagline;
+    Color sc = theme::dim;
+    if (auto j = inst_.job(a.slug); j && j->active()) {
+      const int pct = static_cast<int>(j->fraction() * 100);
+      st = sentenceCase(j->phaseLabel()) + (j->phase.load() == InstallJob::Downloading ? ", " + std::to_string(pct) + "%" : "");
+      sc = theme::ember;
+    } else if (a.update) { st = "Update ready"; sc = theme::ember; }
+    else if (a.builtIn || a.installed) { st = "Installed"; sc = theme::ok; }
+    else if (!a.unsupported.empty()) { st = "Not on this device"; sc = theme::faint; }
+    const TextStyle name = label(24, theme::text), sub = label(18, sc, false);
+    g_.text(g_.ellipsize(a.name, name, lw - 130), kX + 100, y + 17, name);
+    g_.text(g_.ellipsize(st, sub, lw - 130), kX + 100, y + 50, sub);
+  }
+
+  // The chosen one.
+  const AppCard& a = apps[static_cast<size_t>(sel)];
+  const float x = kX + lw + 40, w = W - kX - x, in = x + 48, iw = w - 96;
+  card(g_, x, kTop, w, kBottom - kTop, 34);
+  g_.glow(x + w - 240, kTop + 200, 320, 240, a.accent.alpha(0.12f));
+  artOrPlaceholder(a.artUrl, a.name, in, kTop + 48, 176, 176, 38, now, 512);
+  TextStyle ts = label(50, theme::text);
+  while (ts.size > 30 && g_.measure(a.name, ts).x > iw - 212) ts.size -= 2;
+  g_.text(a.name, in + 212, kTop + 74, ts);
+  TextStyle tag = label(23, theme::dim, false);
+  tag.wrap = iw - 212;
+  g_.text(a.tagline, in + 212, kTop + 142, tag);
+
+  float ty = kTop + 262;
+  TextStyle body = label(22, Color(217, 206, 198), false);
+  body.wrap = iw;
+  body.lineHeight = 1.38f;
+  g_.text(a.blurb, in, ty, body);
+  ty += g_.measure(a.blurb, body).y + 24;
+  std::string fact;
+  Color fc = theme::faint;
+  if (!a.unsupported.empty() && !a.installed) { fact = a.unsupported; fc = theme::warn; }
+  else if (a.builtIn) fact = "Part of Volcano OS";
+  else if (a.installed) fact = a.version.empty() ? "On Home" : "On Home, " + a.version;
+  else fact = a.approxBytes ? "About " + humanBytes(a.approxBytes) + " to download" : "Nothing to download";
+  g_.text(fact, in, ty, label(20, fc, false));
+
+  // Buttons, and progress in their place.
+  const float by = kBottom - 214, bh = 76;
+  const auto job = inst_.job(a.slug);
+  const bool busy = job && job->active();
+  const float optX = in + 400 + 22;
+  if (busy) {
+    const bool queued = job->phase.load() == InstallJob::Queued;
+    std::string st = queued ? "Waiting its turn" : sentenceCase(job->phaseLabel());
+    if (job->phase.load() == InstallJob::Downloading) st += ", " + humanBytes(job->done.load()) + " of " + humanBytes(job->total.load());
+    g_.text(g_.ellipsize(st, label(21, theme::ember), 400), in, by + 8, label(21, theme::ember));
+    ui::progressBar(g_, in, by + 50, 400, 10, queued ? 0 : job->fraction(), theme::magma, Color(247, 241, 236, 36));
+    if (appBtn_ == 0) ui::focusRing(g_, in - 10, by, 420, bh, 22);
+  } else {
+    const auto p = h_.primary(a.slug);
+    pillButton(g_, sentenceCase(p.first), in, by, 400, bh, p.second, appBtn_ == 0);
+  }
+  if (!a.builtIn) {
+    ui::glass(g_, optX, by, bh, bh, bh / 2);
+    if (appBtn_ == 1) ui::focusRing(g_, optX, by, bh, bh, bh / 2);
+    for (int i = -1; i <= 1; ++i) g_.circle(optX + bh / 2 + i * 11, by + bh / 2, 3, theme::text);
+  }
+  TextStyle cs = label(17, theme::faint, false);
+  cs.wrap = iw;
+  cs.lineHeight = 1.3f;
+  g_.text(a.credit, in, kBottom - 108, cs);
+}
+
 // ---- inbox ------------------------------------------------------------------------------------------------
 
 void HubPages::openInbox() {
@@ -1039,6 +1166,7 @@ bool HubPages::handle(Action a) {
     case View::Game: return handleGame(a);
     case View::Store: return handleStore(a);
     case View::Product: return handleProduct(a);
+    case View::Apps: return handleApps(a);
     case View::Inbox: return handleInbox(a);
     case View::Downloads: return handleDownloads(a);
   }
@@ -1050,6 +1178,7 @@ void HubPages::draw(double now) {
     case View::Game: drawGame(now); break;
     case View::Store: drawStore(now); break;
     case View::Product: drawProduct(now); break;
+    case View::Apps: drawApps(now); break;
     case View::Inbox: drawInbox(now); break;
     case View::Downloads: drawDownloads(now); break;
   }

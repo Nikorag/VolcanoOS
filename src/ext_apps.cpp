@@ -165,11 +165,12 @@ void ExternalApp::draw(double now, float, PadStyle style) {
   ui::glass(g, px, 232, pw, ph, 26);
   g.text("Controller", px + 32, 258, ui::label(24, theme::text));
   float ky = 312;
-  for (auto& [a, label] : keys) {
+  for (auto& k : keys) {
     g.lintMute(1);
-    ui::buttonGlyph(g, style, a, px + 32, ky, 26);
+    if (k.name.empty()) ui::buttonGlyph(g, style, k.button, px + 32, ky, 26);
+    else g.text(k.name, px + 32, ky + 2, ui::label(21, theme::text));
     g.lintMute(-1);
-    g.text(label, px + 200, ky + 2, ui::label(21, theme::dim, false));
+    g.text(k.does, px + 200, ky + 2, ui::label(21, theme::dim, false));
     ky += 52;
   }
   if (ownsGuideButton()) {  // Home is taken, so say how to get back out
@@ -198,6 +199,55 @@ void ExternalApp::draw(double now, float, PadStyle style) {
     bx += bw + 22;
   }
   g.text(pkg_.credit, kM, H - 66, ui::label(17, theme::faint, false));
+}
+
+// ---- apps in the browser ------------------------------------------------------------------------
+
+fs::path BrowserApp::profile(const fs::path& browser) const {
+  // A Flatpak browser can only see its own folder.
+  if (const char* home = std::getenv("HOME"); home && browser.string().find("/flatpak/exports/") != std::string::npos)
+    return fs::path(home) / ".var" / "app" / browser.filename() / "data" / ("volcano-" + info().id);
+  return data() / "browser";
+}
+
+bool BrowserApp::prepare(const std::string& url, AppLaunch& l, std::string& err) {
+  const fs::path browser = findBrowser();
+  if (browser.empty()) {
+    err = info().name + " needs the Chromium browser, which isn't installed here.";
+    return false;
+  }
+  const fs::path p = profile(browser);
+  std::error_code ec;
+  fs::create_directories(p, ec);
+  l.title = info().name;
+  l.exe = browser;
+  l.workdir = data();
+  l.log = info().id + ".log";
+  l.args = {"--app=" + url, "--user-data-dir=" + p.string(), "--no-first-run", "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required", "--hide-crash-restore-bubble"};
+#ifdef __linux__
+  l.args.push_back("--password-store=basic");  // no desktop keyring to ask
+#else
+  l.args.push_back("--start-fullscreen");  // on the console cage does that
+#endif
+  if (noGpu_) l.args.push_back("--disable-gpu");
+  return true;
+}
+
+bool BrowserApp::recover(int code, std::string& say) {
+  // The browser aborting at once is nearly always its GPU process (same as for web games, see webview.cpp).
+  if (code > 128 && !noGpu_) {
+    noGpu_ = true;
+    return true;
+  }
+  say = "The browser " + info().name + " runs in stopped straight away. Restart the console and try again.";
+  return false;
+}
+
+void BrowserApp::forget() {
+  const fs::path p = profile(findBrowser());
+  std::error_code ec;
+  if (p != data() / "browser") fs::remove_all(p, ec);
 }
 
 // ---- chiaki-ng ----------------------------------------------------------------------------------
@@ -241,10 +291,10 @@ std::vector<ExternalApp::Step> ChiakiApp::steps() const {
   return {{"Turn on Remote Play on your PlayStation", "PS5: Settings, System, Remote Play. PS4: Settings, Remote Play Connection Settings. Keep it on the same network as this console."},
           {"Choose \"Link Device\" there", "It shows an 8-digit code that works for a few minutes."},
           {"Open chiaki-ng and pick your PlayStation", "It appears by itself when it's switched on. chiaki-ng asks for your account ID (\"Public Lookup\" finds it from your PSN name) and the code."},
-          {"To quit, or to type", "Hold Start and Select for the Volcano OS menu. Choose \"Stop playing\" twice to quit. In a text box, \"Type text\" opens the on-screen keyboard. A USB keyboard works too, and is easier for \"PSN Login\"."}};
+          {"To quit, or to type", "Hold Start and Select for the Volcano OS menu. Choose \"Quit chiaki-ng\" to leave. In a text box, \"Type text\" opens the on-screen keyboard. A USB keyboard works too, and is easier for \"PSN Login\"."}};
 }
 
-std::vector<std::pair<Action, std::string>> ChiakiApp::controls() const {
+std::vector<ExternalApp::Control> ChiakiApp::controls() const {
   return {{Action::Accept, "Select"}, {Action::Back, "Back"}, {Action::Home, "PlayStation button"}, {Action::Start, "Options"}, {Action::Select, "Create / Share"}};
 }
 
@@ -309,7 +359,7 @@ std::vector<std::vector<std::string>> ChiakiApp::typeSteps() const {
 
 // ---- Orbit --------------------------------------------------------------------------------------
 
-OrbitApp::OrbitApp(AppContext& c) : ExternalApp(c), host_(c.main) {
+OrbitApp::OrbitApp(AppContext& c) : BrowserApp(c), host_(c.main) {
   pkg_.approxBytes = 1650000;
   pkg_.credit = "Orbit is open source (MIT) and is downloaded from its own releases. It has no channels of its own: you add yours.";
 #ifdef _WIN32
@@ -339,59 +389,29 @@ std::vector<ExternalApp::Step> OrbitApp::steps() const {
           {"If a channel has no picture or sound", "This version plays through the web browser, which can't decode every format the Android app can, such as MPEG-2 or AC-3."}};
 }
 
-std::vector<std::pair<Action, std::string>> OrbitApp::controls() const {
+std::vector<ExternalApp::Control> OrbitApp::controls() const {
   return {{Action::Accept, "Select"}, {Action::Back, "Back"}, {Action::X, "Options (hold OK)"}, {Action::Y, "Play / pause"},
           {Action::LB, "Rewind"}, {Action::RB, "Fast forward"}, {Action::Home, "Volcano OS menu"}};
 }
 
 bool OrbitApp::start(std::string& err) {
-  const fs::path browser = findBrowser();
-  if (browser.empty()) {
-    err = "Orbit needs the Chromium browser, which isn't installed here.";
-    return false;
-  }
   if (!host_.start(dir(), kOrbitPort, err)) {
     err = "Orbit could not start: " + err + ".";
     return false;
   }
-  std::error_code ec;
-  fs::path profile = data() / "browser";
-  // A Flatpak browser can only see its own folder.
-  if (const char* home = std::getenv("HOME"); home && browser.string().find("/flatpak/exports/") != std::string::npos)
-    profile = fs::path(home) / ".var" / "app" / browser.filename() / "data" / "volcano-orbit";
-  fs::create_directories(profile, ec);
   AppLaunch l;
-  l.title = "Orbit";
-  l.exe = browser;
-  l.workdir = data();
-  l.log = "orbit.log";
-  // Playlists, guides and media servers mostly don't send the headers a browser wants before letting a page read
-  // them (the Android app never needed them), so that check is off. Only for this profile, which only ever opens
-  // Orbit's own files from this machine; the page is also barred from loading code from anywhere else (webhost.cpp).
-  l.args = {"--app=" + host_.url(), "--user-data-dir=" + profile.string(), "--disable-web-security", "--test-type",
-            "--no-first-run", "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required"};
-#ifdef __linux__
-  l.args.push_back("--password-store=basic");
-#else
-  l.args.push_back("--start-fullscreen");
-#endif
-  if (noGpu_) l.args.push_back("--disable-gpu");
-  if (c_.launch(l)) return true;
+  if (prepare(host_.url(), l, err)) {
+    // Playlists, guides and media servers mostly don't send the headers a browser wants before letting a page read
+    // them (the Android app never needed them), so that check is off. Only for this profile, which only ever opens
+    // Orbit's own files from this machine; the page is also barred from loading code from anywhere else (webhost.cpp).
+    l.args.insert(l.args.end(), {"--disable-web-security", "--test-type"});
+    if (c_.launch(l)) return true;
+  }
   host_.stop();
   return false;
 }
 
 void OrbitApp::ended() { host_.stop(); }
-
-bool OrbitApp::recover(int code, std::string& say) {
-  // The browser aborting at once is nearly always its GPU process (same as for web games, see webview.cpp).
-  if (code > 128 && !noGpu_) {
-    noGpu_ = true;
-    return true;
-  }
-  say = "The browser Orbit runs in stopped straight away. Restart the console and try again.";
-  return false;
-}
 
 bool OrbitApp::sessionAction(Action a) {
   const char* k = nullptr;

@@ -68,6 +68,7 @@ void SystemPages::open(SysTab t) {
       refreshBt(false);
       break;
     case SysTab::About:
+      aSel_ = canUpdate() && h_.updater->available() ? kUpdate : 0;
       refreshStatus();
       break;
     case SysTab::Sound: refreshAudio(); break;
@@ -103,7 +104,7 @@ bool SystemPages::handle(Action a) {
     return false;
   }
   const bool list = tab_ == SysTab::Sound || tab_ == SysTab::Display || tab_ == SysTab::Storage;
-  if (a == Action::Left && !list && (tab_ != SysTab::About || aSel_ == 0)) {
+  if (a == Action::Left && !list && (tab_ != SysTab::About || aSel_ <= 0)) {
     railFocus_ = true;
     h_.tick();
     return false;
